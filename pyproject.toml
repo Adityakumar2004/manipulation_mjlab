@@ -10,7 +10,7 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-mjlab = { path = "/media/cvlab/EXTDRIVE/sudhir/continual_learning/mjlab", editable = true }
+mjlab = { path = "../mjlab", editable = true }
 
 [build-system]
 requires = ["uv_build>=0.8.18,<0.9.0"]
@@ -18,7 +18,7 @@ build-backend = "uv_build"
 
 [project.scripts]
 play-deploy = "kinova_tasks.play_deploy:main"
-play = "kinova_tasks.play_keyboard:main"
+kplay = "kinova_tasks.play_keyboard:main"
 
 [project.entry-points."mjlab.tasks"]
 kinova_tasks = "kinova_tasks"

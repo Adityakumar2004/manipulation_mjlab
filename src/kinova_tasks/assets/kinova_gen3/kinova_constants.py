@@ -3,9 +3,8 @@
 from pathlib import Path
 import mujoco
 
-from mjlab.actuator import XmlMotorActuatorCfg, XmlPositionActuatorCfg
+from mjlab.actuator import XmlActuatorCfg
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
-from mjlab.utils.os import update_assets
 
 ##
 # MJCF and assets.
@@ -16,21 +15,12 @@ KINOVA_GEN3_GRIPPER_XML: Path = _HERE / "xmls" / "gen3_gripper.xml"
 KINOVA_GEN3_NO_GRIPPER_XML: Path = _HERE / "xmls" / "gen3_no_gripper_torque.xml"
 
 
-def get_assets(meshdir: str) -> dict[str, bytes]:
-    """Load Kinova Gen3 mesh assets."""
-    assets: dict[str, bytes] = {}
-    update_assets(assets, KINOVA_GEN3_GRIPPER_XML.parent / "assets", meshdir)
-    return assets
-
-
 def get_spec() -> mujoco.MjSpec:
     """Load Kinova Gen3 with Robotiq 2F-85 gripper for position control.
 
     Includes the 7-DOF arm with position actuators plus the parallel gripper mechanism.
     """
-    spec = mujoco.MjSpec.from_file(str(KINOVA_GEN3_GRIPPER_XML))
-    spec.assets = get_assets(spec.meshdir)
-    return spec
+    return mujoco.MjSpec.from_file(str(KINOVA_GEN3_GRIPPER_XML))
 
 
 ##
@@ -132,8 +122,8 @@ INIT_STATE_PEGINHOLE = EntityCfg.InitialStateCfg(
 # Articulation config.
 ##
 
-# XmlPositionActuatorCfg automatically finds and uses actuators defined in the XML
-KINOVA_ACTUATORS = XmlPositionActuatorCfg(
+# XmlActuatorCfg automatically finds and uses actuators defined in the XML
+KINOVA_ACTUATORS = XmlActuatorCfg(
     target_names_expr=(".*",),  # Match all joints (arm + gripper)
 )
 
@@ -211,13 +201,11 @@ INIT_STATE_NO_GRIPPER = EntityCfg.InitialStateCfg(
 
 def get_no_gripper_spec() -> mujoco.MjSpec:
     """Load Kinova Gen3 arm without gripper using native torque actuators."""
-    spec = mujoco.MjSpec.from_file(str(KINOVA_GEN3_NO_GRIPPER_XML))
-    spec.assets = get_assets(spec.meshdir)
-    return spec
+    return mujoco.MjSpec.from_file(str(KINOVA_GEN3_NO_GRIPPER_XML))
 
 
-# XmlMotorActuatorCfg keeps the native <motor> torque actuators from the XML
-KINOVA_NO_GRIPPER_ACTUATORS = XmlMotorActuatorCfg(
+# XmlActuatorCfg keeps the native <motor> torque actuators from the XML
+KINOVA_NO_GRIPPER_ACTUATORS = XmlActuatorCfg(
     target_names_expr=("joint_.*",),
 )
 

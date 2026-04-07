@@ -518,7 +518,7 @@ def kinova_peg_in_hole_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
             # Home EE pose from default joint config (pinch_site FK)
             home_pos=(-0.024850, -0.482624, 0.174564),
             home_quat=(0.0, 1.0, 0.0, 0.0),
-            kp_task=1.0,
+            # kp_task=1.0,
             damping=0.05,
             max_dq=0.5,
             position_weight=1.0,

@@ -1,0 +1,23 @@
+different sampling regimes:- 
+- 1) close command sampling  and small initial position range:
+- command sampling is within a bounding box (5cm) around the initial position of the end effector (it should also be cross verified by ik) 
+- initial position of the robot is sampled from a small range of joint angle offsets to the default joint position 
+
+- 2) large base angle command:-
+- command sampling is done using a small offset to the initial configuration of the joint angles(1-6 joints), but the base angle is sampled from a large range of offsets (e.g. 360 degrees)
+- intial position of the robot is sampled from a small range of joint angle offsets to the default joint position
+
+- 3) large last joint angle command:-
+- command sampling is done using a small offset to the initial configuration of the joint angles(0-3 joints), but the last joint angles (4,5,6) are sampled from a large range of offsets while also respecting the joint limits
+- intial position of the robot is sampled from a small range of joint angle offsets to the default joint position
+
+- 4) extreme sampling:-
+- command sampling is done with small offsets to the initial configuration of the joint angles
+- intial position of the robot is sampled from extreme joint angles like close to collision configurations, close to joint limits, etc, while also respecting the joint limits
+
+- 5) random sampling:- 
+- command and intial position sampling is done randomly within the joint limits
+
+- a uniform sampling will be done for all the above regimes
+
+- also i would like to know if its possible to penalize self collisions and is it better to do so 
