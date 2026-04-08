@@ -25,12 +25,12 @@ from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.rl import RslRlOnPolicyRunnerCfg
 from mjlab.scene import SceneCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.terrains import TerrainEntityCfg
 import mjlab.envs.mdp as mdp
 from mjlab.utils.lab_api.math import (
+    axis_angle_from_quat,
     compute_pose_error,
     matrix_from_quat,
-    quat_from_euler_xyz,
-    quat_mul,
     sample_uniform,
 )
 from mjlab.viewer import ViewerConfig
@@ -39,6 +39,10 @@ if TYPE_CHECKING:
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.viewer.debug_visualizer import DebugVisualizer
 
+
+_HOME_JOINT_POS = (0.0, 0.3490658504, 0.0, 1.7453292519, 0.0, -0.5235987756, -1.5707963268)
+_HOME_POS = (0.733607, -0.024850, 0.523015)
+_HOME_QUAT = (0.5, 0.5, 0.5, 0.5)  # w, x, y, z
 
 _TARGET_FRAME_COLORS = (
     (1.0, 0.4, 0.4),  # X — coral red
@@ -73,6 +77,13 @@ class ReachPoseCommand(CommandTerm):
         self.target_quat = torch.zeros(self.num_envs, 4, device=self.device)
         self.target_quat[:, 0] = 1.0  # identity quaternion
 
+        # FK lag buffer: stores the post-reset EE pose from the most recent resample.
+        # On the next resample for an env this becomes the new target, guaranteeing
+        # the target is always a pose the robot can physically reach.
+        home_local = torch.tensor(_HOME_POS, device=self.device)
+        self._fk_buf_pos = (home_local + env.scene.env_origins).clone()   # (num_envs, 3)
+        home_quat = torch.tensor(_HOME_QUAT, device=self.device)
+        self._fk_buf_quat = home_quat.unsqueeze(0).expand(self.num_envs, -1).clone()
 
     @property
     def command(self) -> torch.Tensor:
@@ -80,23 +91,20 @@ class ReachPoseCommand(CommandTerm):
         return torch.cat([self.target_pos, self.target_quat], dim=-1)
 
     def _resample_command(self, env_ids: torch.Tensor) -> None:
-        n = len(env_ids)
-        ori_r = self.cfg.ori_range
-
-        lo = torch.tensor(self.cfg.pos_lo, device=self.device)
-        hi = torch.tensor(self.cfg.pos_hi, device=self.device)
-        self.target_pos[env_ids] = sample_uniform(lo, hi, (n, 3), device=self.device)
-
         robot: Entity = self._env.scene[self.cfg.entity_name]
-        ee_quat = robot.data.site_quat_w[env_ids, self._site_ids].squeeze(1)
-        euler = sample_uniform(
-            torch.tensor([ori_r[0]] * 3, device=self.device),
-            torch.tensor([ori_r[1]] * 3, device=self.device),
-            (n, 3),
-            device=self.device,
-        )
-        delta_quat = quat_from_euler_xyz(euler[:, 0], euler[:, 1], euler[:, 2])
-        self.target_quat[env_ids] = quat_mul(ee_quat, delta_quat)
+
+        # site_pos_w is valid here: sim.forward() is called before command_manager.compute()
+        cur_pos = robot.data.site_pos_w[:, self._site_ids].squeeze(1)    # (num_envs, 3) world
+        cur_quat = robot.data.site_quat_w[:, self._site_ids].squeeze(1)  # (num_envs, 4)
+
+        # Serve the buffered FK pose from the PREVIOUS reset as this episode's target.
+        # The robot starts at a freshly randomised joint config, so target ≠ start.
+        self.target_pos[env_ids] = self._fk_buf_pos[env_ids]
+        self.target_quat[env_ids] = self._fk_buf_quat[env_ids]
+
+        # Store THIS episode's starting EE pose for use as the next episode's target.
+        self._fk_buf_pos[env_ids] = cur_pos[env_ids].clone()
+        self._fk_buf_quat[env_ids] = cur_quat[env_ids].clone()
 
     def _update_metrics(self) -> None:
         pass
@@ -110,32 +118,33 @@ class ReachPoseCommand(CommandTerm):
         if not env_indices:
             return
 
-        # Draw workspace bounding box (edges only) — drawn once, global label.
         lo = np.array(self.cfg.pos_lo, dtype=np.float32)
         hi = np.array(self.cfg.pos_hi, dtype=np.float32)
-        # 8 corners indexed by (ix, iy, iz) ∈ {0,1}³
-        corners = np.array([
+        local_corners = np.array([
             [lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]],
             [lo[0], hi[1], lo[2]], [hi[0], hi[1], lo[2]],
             [lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]],
             [lo[0], hi[1], hi[2]], [hi[0], hi[1], hi[2]],
         ])
-        # 12 edges of the box
         edges = [
             (0,1),(2,3),(4,5),(6,7),  # along x
             (0,2),(1,3),(4,6),(5,7),  # along y
             (0,4),(1,5),(2,6),(3,7),  # along z
         ]
-        for idx, (a, b) in enumerate(edges):
-            visualizer.add_cylinder(
-                start=corners[a],
-                end=corners[b],
-                radius=0.005,
-                color=(0.8, 0.8, 0.2, 0.6),
-                label=f"workspace_box_edge_{idx}",
-            )
 
         for i in env_indices:
+            origin = self._env.scene.env_origins[i].cpu().numpy()
+            corners = local_corners + origin  # offset to world frame
+
+            for idx, (a, b) in enumerate(edges):
+                visualizer.add_cylinder(
+                    start=corners[a],
+                    end=corners[b],
+                    radius=0.005,
+                    color=(0.8, 0.8, 0.2, 0.6),
+                    label=f"workspace_box_edge_{i}_{idx}",
+                )
+
             tgt_pos = self.target_pos[i]
             tgt_quat = self.target_quat[i]
             tgt_rotm = matrix_from_quat(tgt_quat.unsqueeze(0)).squeeze(0).cpu().numpy()
@@ -157,6 +166,7 @@ class ReachPoseCommandCfg(CommandTermCfg):
     pos_lo: tuple[float, float, float] = (-1.0, -1.0, -0.3)
     pos_hi: tuple[float, float, float] = ( 1.0,  1.0,  1.2)
     ori_range: tuple[float, float] = (-0.3, 0.3)
+    target_pos_delta_max: float | None = None
     pos_threshold: float = 0.02
 
     def build(self, env: ManagerBasedRlEnv) -> ReachPoseCommand:
@@ -180,6 +190,29 @@ def joint_pos(env: ManagerBasedRlEnv, entity_name: str = "robot") -> torch.Tenso
     """Absolute joint positions (rad)."""
     robot: Entity = env.scene[entity_name]
     return robot.data.joint_pos
+
+
+def ee_pose(
+    env: ManagerBasedRlEnv,
+    entity_name: str = "robot",
+    site_name: str = "pinch_site",
+) -> torch.Tensor:
+    """Current EE pose [pos(3), axis_angle(3)] in local (robot-base) frame."""
+    robot: Entity = env.scene[entity_name]
+    site_ids = robot.find_sites(site_name)[0]
+    pos = robot.data.site_pos_w[:, site_ids].squeeze(1) - env.scene.env_origins
+    quat = robot.data.site_quat_w[:, site_ids].squeeze(1)
+    return torch.cat([pos, axis_angle_from_quat(quat)], dim=-1)
+
+
+def target_pose(
+    env: ManagerBasedRlEnv,
+    command_name: str = "reach_pose",
+) -> torch.Tensor:
+    """Target pose [pos(3), axis_angle(3)] in local (robot-base) frame."""
+    cmd = _get_reach_command(env, command_name)
+    local_pos = cmd.target_pos - env.scene.env_origins
+    return torch.cat([local_pos, axis_angle_from_quat(cmd.target_quat)], dim=-1)
 
 
 def joint_vel(env: ManagerBasedRlEnv, entity_name: str = "robot") -> torch.Tensor:
@@ -408,13 +441,30 @@ def reset_joints_random(
     env: ManagerBasedRlEnv,
     env_ids: torch.Tensor,
     entity_name: str = "robot",
+    joint_delta_max: float | None = None,
 ) -> None:
-    """Reset joints to positions sampled uniformly within soft limits."""
+    """Reset joints to home pose ± uniform delta, clipped to soft limits.
+
+    If joint_delta_max is None, falls back to uniform sampling over full soft limits.
+    """
     robot: Entity = env.scene[entity_name]
     soft_limits = robot.data.soft_joint_pos_limits  # (num_envs, num_joints, 2)
     lo = soft_limits[env_ids, :, 0]
     hi = soft_limits[env_ids, :, 1]
-    joint_pos = lo + (hi - lo) * torch.rand_like(lo)
+
+    if joint_delta_max is None:
+        joint_pos = lo + (hi - lo) * torch.rand_like(lo)
+    else:
+        n = len(env_ids)
+        home = torch.tensor(_HOME_JOINT_POS, device=env.device).unsqueeze(0).expand(n, -1)
+        delta = sample_uniform(
+            torch.full((len(_HOME_JOINT_POS),), -joint_delta_max, device=env.device),
+            torch.full((len(_HOME_JOINT_POS),), joint_delta_max, device=env.device),
+            (n, len(_HOME_JOINT_POS)),
+            device=env.device,
+        )
+        joint_pos = torch.max(torch.min(home + delta, hi), lo)
+
     joint_vel = torch.zeros_like(joint_pos)
     robot.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=env_ids)
 
@@ -432,21 +482,22 @@ def reach_ori_curriculum(
     hold_iters: int = 200,
     step_iters: int = 100,
     step_deg: float = 10.0,
+    max_deg: float = 180.0,
     num_steps_per_env: int = 24,
 ) -> dict[str, torch.Tensor]:
-    """Grow ori_range from start_deg → ±180° as training progresses.
+    """Grow ori_range from start_deg → max_deg as training progresses.
 
     Schedule (training iterations = common_step_counter // num_steps_per_env):
       [0, hold_iters)                       → ±start_deg
       [hold_iters, hold_iters+step_iters)   → ±(start_deg + step_deg)
-      every further step_iters              → +step_deg … until ±180°
+      every further step_iters              → +step_deg … until ±max_deg
     """
     del env_ids  # unused — curriculum applies globally
     command_term = env.command_manager.get_term(command_name)
     cfg: ReachPoseCommandCfg = command_term.cfg  # type: ignore[assignment]
 
     train_iter = env.common_step_counter // num_steps_per_env
-    max_rad = _math.pi  # full span ±180°
+    max_rad = max_deg * _DEG_TO_RAD
 
     if train_iter < hold_iters:
         current_rad = start_deg * _DEG_TO_RAD
@@ -461,6 +512,76 @@ def reach_ori_curriculum(
     return {"ori_range_deg": torch.tensor(current_rad / _DEG_TO_RAD)}
 
 
+def reach_pos_curriculum(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    command_name: str = "reach_pose",
+    start_m: float = 0.05,
+    hold_iters: int = 200,
+    step_iters: int = 100,
+    step_m: float = 0.05,
+    max_m: float = 0.5,
+    num_steps_per_env: int = 24,
+) -> dict[str, torch.Tensor]:
+    """Grow target_pos_delta_max from start_m → max_m as training progresses.
+
+    Schedule (training iterations = common_step_counter // num_steps_per_env):
+      [0, hold_iters)                       → start_m
+      [hold_iters, hold_iters+step_iters)   → start_m + step_m
+      every further step_iters              → +step_m … until max_m
+    """
+    del env_ids
+    command_term = env.command_manager.get_term(command_name)
+    cfg: ReachPoseCommandCfg = command_term.cfg  # type: ignore[assignment]
+
+    train_iter = env.common_step_counter // num_steps_per_env
+
+    if train_iter < hold_iters:
+        current = start_m
+    else:
+        increments = (train_iter - hold_iters) // step_iters + 1
+        current = min(start_m + increments * step_m, max_m)
+
+    cfg.target_pos_delta_max = current
+    return {"target_pos_delta_max_m": torch.tensor(current)}
+
+
+def reach_joint_curriculum(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    event_name: str = "reset_robot_joints",
+    start_deg: float = 10.0,
+    hold_iters: int = 200,
+    step_iters: int = 100,
+    step_deg: float = 10.0,
+    max_deg: float = 180.0,
+    num_steps_per_env: int = 24,
+) -> dict[str, torch.Tensor]:
+    """Grow joint_delta_max from start_deg → max_deg as training progresses.
+
+    Schedule (training iterations = common_step_counter // num_steps_per_env):
+      [0, hold_iters)                       → start_deg
+      [hold_iters, hold_iters+step_iters)   → start_deg + step_deg
+      every further step_iters              → +step_deg … until max_deg
+    """
+    del env_ids
+    event_cfg = env.event_manager.get_term_cfg(event_name)
+
+    train_iter = env.common_step_counter // num_steps_per_env
+    max_rad = max_deg * _DEG_TO_RAD
+
+    if train_iter < hold_iters:
+        current_rad = start_deg * _DEG_TO_RAD
+    else:
+        increments = (train_iter - hold_iters) // step_iters + 1
+        current_rad = min(
+            start_deg * _DEG_TO_RAD + increments * step_deg * _DEG_TO_RAD,
+            max_rad,
+        )
+
+    event_cfg.params["joint_delta_max"] = current_rad
+    return {"joint_delta_max_deg": torch.tensor(current_rad / _DEG_TO_RAD)}
+
 
 # ---------------------------------------------------------------------------
 # Environment configuration
@@ -471,8 +592,7 @@ def kinova_reach_osc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     """Kinova Gen3 reach task with OSC torque control (arm only, no gripper).
 
     Goal: move pinch_site to a randomised 6D target pose. The target is
-    resampled every 3 s (mid-episode) via the command manager, following
-    the standard mjlab pattern.
+    resampled only on episode reset (resampling_time_range > episode_length_s).
 
     Actions (6D):
         relative pos + axis-angle delta applied to current EE pose
@@ -484,6 +604,11 @@ def kinova_reach_osc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "joint_vel": ObservationTermCfg(func=joint_vel),
         "ee_to_target": ObservationTermCfg(
             func=ee_to_target,
+            params={"command_name": "reach_pose"},
+        ),
+        "ee_pose": ObservationTermCfg(func=ee_pose),
+        "target_pose": ObservationTermCfg(
+            func=target_pose,
             params={"command_name": "reach_pose"},
         ),
         "actions": ObservationTermCfg(func=mdp.last_action),
@@ -513,20 +638,26 @@ def kinova_reach_osc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
     commands = {
         "reach_pose": ReachPoseCommandCfg(
-            resampling_time_range=(3.0, 3.0),  # resample every 3 s mid-episode
+            resampling_time_range=(1e9, 1e9),  # only resample on reset
             debug_vis=True,
             pos_lo=(-1.0, -1.0, -0.3),
             pos_hi=( 1.0,  1.0,  1.2),
             ori_range=(-3.14159, 3.14159),
+            target_pos_delta_max=0.20,  # seeded; grown by reach_pos_curriculum
             pos_threshold=0.02,
         ),
     }
 
     events = {
+        "reset_base": EventTermCfg(
+            func=mdp.reset_root_state_uniform,
+            mode="reset",
+            params={"pose_range": {}, "velocity_range": {}},
+        ),
         "reset_robot_joints": EventTermCfg(
             func=reset_joints_random,
             mode="reset",
-            params={"entity_name": "robot"},
+            params={"entity_name": "robot", "joint_delta_max": 10.0 * _DEG_TO_RAD},  # seeded; grown by reach_joint_curriculum
         ),
     }
 
@@ -566,7 +697,32 @@ def kinova_reach_osc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
                 "start_deg": 10.0,
                 "hold_iters": 200,
                 "step_iters": 100,
-                "step_deg": 10.0,
+                "step_deg": 5.0,
+                "max_deg": 20.0,
+                "num_steps_per_env": 24,
+            },
+        ),
+        "target_pos_delta": CurriculumTermCfg(
+            func=reach_pos_curriculum,
+            params={
+                "command_name": "reach_pose",
+                "start_m": 0.20,
+                "hold_iters": 200,
+                "step_iters": 100,
+                "step_m": 0.10,
+                "max_m": 1.0,
+                "num_steps_per_env": 24,
+            },
+        ),
+        "joint_delta": CurriculumTermCfg(
+            func=reach_joint_curriculum,
+            params={
+                "event_name": "reset_robot_joints",
+                "start_deg": 10.0,
+                "hold_iters": 200,
+                "step_iters": 100,
+                "step_deg": 5.0,
+                "max_deg": 20.0,
                 "num_steps_per_env": 24,
             },
         ),
@@ -593,9 +749,14 @@ def kinova_reach_osc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
     cfg = ManagerBasedRlEnvCfg(
         scene=SceneCfg(
+            terrain=TerrainEntityCfg(terrain_type="plane"),
             num_envs=1,
             env_spacing=1.5,
             entities={"robot": get_kinova_no_gripper_robot_cfg()},
+            spec_fn=lambda spec: [
+                setattr(g, "contype", 0) or setattr(g, "conaffinity", 0)
+                for g in spec.geoms if g.name == "terrain"
+            ],
         ),
         observations={
             "actor": ObservationGroupCfg(actor_terms, enable_corruption=False),
@@ -612,7 +773,7 @@ def kinova_reach_osc_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
             origin_type=ViewerConfig.OriginType.ASSET_BODY,
             entity_name="robot",
             body_name="base_link",
-            distance=1.5,
+            distance=2.2,
             elevation=-5.0,
             azimuth=120.0,
         ),
