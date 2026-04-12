@@ -1,0 +1,24 @@
+- the current setup the main thread provides the target that the simulation and real hardware osc tracks
+- for system identification i want the simulation and real hardware to track a chirp signal note the error between them 
+-- now here the chirp signal has an equation paramterized with time t from this equation we get the target end effector pose that needs to be tracked
+-- frequncy min of chirp signal 0.1 max is 2.0 hz 3 cm 
+-- frequncy at which the end effector target is set from the paramterized chirp signal is 50 hz
+-- frquency at which the logging of joint data, end effector data (if possible) = frequency at which torques are sent and state is read from the robot 
+   = the frequncy of the physics dt of the simulation
+   = the frequency at which the simulation osc is tracking a target (since at simulation at every phsyics dt or sim step apply action is called which computes the osc torques and sends to the jointeffortaction i.ees sent to the actuator)
+   = 500 hz 
+-- duration 40 sec for the chirp signal
+-- configuration at which we have to excute this chirp signal there are few configurations in my mind but lets begin with one configuration (you can look at the home config of osc_reach.py for that configuration)
+--- note since when i turn the osc on (like switching to low level, turning on the torque mode ) there is a sudden jerk so for this reason i would like to note the intial configuration once osc is on and 
+    give it 2 secs to settle and take this as the configuation in the simulation as the intial configuaration. did you get this point ?
+-- the axis about which the chirp signal is executed lets have all the three axes one after the other what say?
+
+- now logging at 500 hz may slow down the system, and also logging might slow down the send and recieve to and from the real robot hardware so we need a separate process for logging
+-- also logging at 500 hz would still slow down the process so i am thinking to maintain a buffer that keeps appending the data and at an interval of 100hz it writes to the disk what do you say ?
+-- also its important to make sure the timestamp at which i receive the data at the osc control loop at 500hz should be noted 
+
+- coming to the architecture i was thinking to have similar architecure as this "nn_policy/sim2real_osc.py"
+-- replace the main thread's keyboard with the chirp signal commands i am also wondering if there is a better alternative to have two seperate threads for keyboard and chirp signal target and using gui i will switch between them
+-- add an additional process for logging 
+-- have the decimation = 1 i.e., no substeps 
+-- gui panels for start stop the chirp process 

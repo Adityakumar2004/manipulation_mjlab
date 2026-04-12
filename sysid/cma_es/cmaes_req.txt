@@ -1,0 +1,20 @@
+- i am intereseted only in arm joints not thre gripper
+- i am thinking to have a cma-es style finetuning of fricition loss, armature and damping paramters you may look at this "/home/tih_auto_hpz4/Aditya/isaacsim/UWLab" 
+  for reference they also performed a similar way of sys identification
+- i want to estimate fricition loss, armature and damping paramters for every joint
+- here is the code for my data collection "sysid/collect_sysid.py", here is the log files "sysid/logs"
+-- each of the exp folder inside the logs have different configurations, axis of excitation
+- first lets discuss what the uw_lab approach is and then i will refine what i want 
+
+refinement:-
+- i have logs along different axis and different configurations i will collect more but for now take these logs as reference and start implementing cma-es 
+- for now ignore the sim data named sim.npz it doesnt have any purpose just for the sake of logging i saved it 
+- what i want is to divide the number of parallel environments as num_envs/num_log_exps, i hope you got the point why i want it this way so that every exp's data is given equal weight for fine tu ning the paramters
+- also i have some doubts how will you sync the timing, like the data collected is on real system with real timestamps and in simulation you may not have one-one correspondances right ? 
+
+doubts:-  
+- during the error clculation of cma-es algorightm should the target pose for the sim to track be provided as an implicit chirp signal or sample it from the logged data ?
+-- like there are two ways of doing this maybe :-
+--- 1) where we provide teh target poses using implicit chirp eqwuation and then log the data continuously in simulation and the find the error between the simulation joint data and the real world joint data (some how may be interpolating the closest timestamped value this interpolation can either be done on simulation side data or realworld data)
+--- 2) wehre we provide te target poses also taken fromt eh log data and then do the same error finding method as in 1) (like the interpolation and all )
+-- also i am not sure of how to deal with the time stamp correspondances between the sim data and the real hardware logged data (for both joints --> error calculation and if we are using method 2 we might also have to deal with the correspondance problem for pose targets)
