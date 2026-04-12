@@ -37,7 +37,7 @@ import viser
 import viser.transforms as vtf
 from mujoco import mj_id2name, mjtGeom, mjtObj
 
-from mjlab.viewer.viser.conversions import (
+from .conversions import (
     get_body_name,
     group_geoms_by_visual_compat,
     is_fixed_body,
