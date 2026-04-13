@@ -1,0 +1,4 @@
+- the current code of sim2real_osc takes the keyboard delta input and calculates the target to be tracked in the main thread for both simulation and real and then sends this toarget via the shared memory (of shm and thread)
+   what i want is that let the process action take care of it the computation of the target pose to track 
+- for the simulation thread action cfg being used is the jointeffortaction that only sends the torques and that the torques are being calculated using pinochio what i want is to replicate the exact thing used in the 
+  simulation "src/kinova_tasks/tasks/actions/osc.py", "src/kinova_tasks/tasks/reach_osc.py", 
