@@ -10,7 +10,7 @@ Pipeline:
   3. CMA-ES outer loop:
        a. Sample population of candidates  (pop_size = num_envs)
        b. Divide envs evenly across experiments so every exp contributes equally
-       c. Reset sim to q0, replay logged tgt_pos/tgt_quat through OSC,
+       c. Reset sim to q0, replay logged torques open-loop,
           accumulate MSE(sim_q, real_q) per env
        d. Score per candidate = mean MSE across experiments
        e. Tell CMA-ES scores, repeat
@@ -116,6 +116,9 @@ def load_and_resample(npz_path: Path) -> dict:
     q_raw    = d["q"].astype(np.float64)
     tgt_pos  = d["tgt_pos"].astype(np.float64)
     tgt_quat = d["tgt_quat"].astype(np.float64)
+    # logged tau includes TAU_OFFSETS (hardware zero-offset) — strip them for sim
+    TAU_OFFSETS = np.array([0.0, 0.0, -0.5, 0.0, 0.0, 1.0, 0.0])
+    tau_raw  = d["tau"].astype(np.float64) - TAU_OFFSETS
 
     # Detect mid-recording gaps (robot repositioned between sessions).
     # Any dt > 10x median is a gap — truncate there so sim never sees a
@@ -124,12 +127,11 @@ def load_and_resample(npz_path: Path) -> dict:
     median_dt  = np.median(dts)
     gap_idx    = np.where(dts > 10 * median_dt)[0]
     if gap_idx.size > 0:
-        first_gap = int(gap_idx[0])
-        # keep only samples after the last gap (the clean continuous recording)
         last_gap  = int(gap_idx[-1]) + 1
         q_raw    = q_raw[last_gap:]
         tgt_pos  = tgt_pos[last_gap:]
         tgt_quat = tgt_quat[last_gap:]
+        tau_raw  = tau_raw[last_gap:]
 
     N = len(q_raw)
     t_uniform = np.arange(N) * PHYSICS_DT
@@ -139,6 +141,7 @@ def load_and_resample(npz_path: Path) -> dict:
         "q":        q_raw.astype(np.float32),
         "tgt_pos":  tgt_pos.astype(np.float32),
         "tgt_quat": tgt_quat.astype(np.float32),
+        "tau":      tau_raw.astype(np.float32),
         "q0":       q_raw[0].astype(np.float32),
     }
 
@@ -230,8 +233,6 @@ def rollout(
     arm_ctrl_ids: list[int],
     exp_data:     list[dict],
     envs_per_exp: int,
-    osc_backend:  str,
-    osc:          object,          # MjwarpOSC or PinocchioOSC instance
     device:       str,
     gpu_traj:     list[dict],      # pre-uploaded GPU tensors per experiment
 ) -> np.ndarray:
@@ -254,7 +255,6 @@ def rollout(
     # ctrl buffer — live view into warp data, stays on GPU
     ctrl_t   = wp.to_torch(data_warp.ctrl)    # (N, nctrl)
     qpos_t   = wp.to_torch(data_warp.qpos)    # (N, nq)
-    qvel_t   = wp.to_torch(data_warp.qvel)    # (N, nv)
     ctrl_t.zero_()
 
     # pre-build index tensors for arm joints (GPU)
@@ -263,37 +263,23 @@ def rollout(
 
     for step in range(max_T):
 
-        # ── compute torques per experiment group ──────────────────────────────
+        # ── broadcast recorded torques + accumulate MSE per experiment ──────────
         for exp_idx in range(n_exps):
             if step >= T_steps[exp_idx]:
                 continue
 
-            s = exp_idx * envs_per_exp
-            e = s + envs_per_exp
+            s  = exp_idx * envs_per_exp
+            e  = s + envs_per_exp
             gt = gpu_traj[exp_idx]
 
-            if osc_backend == "mjwarp":
-                tgt_pos_t  = gt["tgt_pos_wxyz_t"][step].unsqueeze(0).expand(envs_per_exp, -1)   # (K, 3)
-                tgt_quat_t = gt["tgt_quat_wxyz_t"][step].unsqueeze(0).expand(envs_per_exp, -1)  # (K, 4)
-                tau = osc.compute_torques(tgt_pos_t, tgt_quat_t, s, e)   # (K, 7) on GPU
-            else:
-                # pinocchio — unavoidable CPU transfer
-                q_np  = qpos_t[s:e][:, dof_idx].cpu().numpy()
-                dq_np = qvel_t[s:e][:, dof_idx].cpu().numpy()
-                tgt_pos_np  = gt["tgt_pos_np"][step][np.newaxis].repeat(envs_per_exp, axis=0)
-                tgt_quat_np = gt["tgt_quat_np"][step][np.newaxis].repeat(envs_per_exp, axis=0)
-                tau = torch.tensor(
-                    osc.compute_torques(tgt_pos_np, tgt_quat_np, q_np, dq_np),
-                    dtype=torch.float32, device=device,
-                )   # (K, 7)
-
-            # write torques — single batched index_put
+            # same recorded torque broadcast to all envs in this group
+            tau = gt["tau_t"][step].unsqueeze(0).expand(envs_per_exp, -1)  # (K, 7)
             ctrl_t[s:e][:, ctrl_idx] = tau
 
-            # accumulate MSE on GPU — no transfer
-            q_sim  = qpos_t[s:e][:, dof_idx]               # (K, 7)
-            real_q = gt["real_q_t"][step]                   # (7,)
-            err    = q_sim - real_q.unsqueeze(0)            # (K, 7)
+            # accumulate MSE on GPU
+            q_sim  = qpos_t[s:e][:, dof_idx]       # (K, 7)
+            real_q = gt["real_q_t"][step]           # (7,)
+            err    = q_sim - real_q.unsqueeze(0)    # (K, 7)
             scores_t[s:e] += err.pow(2).sum(dim=1).double()
             counts_t[s:e] += 1
 
@@ -313,8 +299,8 @@ def main() -> None:
     parser.add_argument("--num-envs",    type=int,   default=63)
     parser.add_argument("--max-iter",    type=int,   default=200)
     parser.add_argument("--sigma",       type=float, default=0.3)
-    parser.add_argument("--osc-backend", default="mjwarp", choices=["mjwarp", "pinocchio"],
-                        help="mjwarp = GPU batched (fast); pinocchio = exact hardware match")
+    parser.add_argument("--osc-backend", default="none", choices=["none", "mjwarp", "pinocchio"],
+                        help="none = open-loop recorded torques (fast); mjwarp/pinocchio = closed-loop OSC (legacy)")
     parser.add_argument("--max-steps",   type=int, default=5000,
                         help="max trajectory steps per experiment (500 Hz → 5000 = 10s)")
     parser.add_argument("--xml",         default=None,
@@ -374,31 +360,6 @@ def main() -> None:
     data_warp  = mjwarp.make_data(model_cpu, nworld=n_envs)
     expand_model_fields(model_warp, n_envs, ["dof_damping", "dof_armature", "dof_frictionloss"])
 
-    # ── build OSC ─────────────────────────────────────────────────────────────
-    posture_rad = kinova_deg_to_rad(HOME_DEG)
-
-    if args.osc_backend == "mjwarp":
-        from osc_mjwarp import MjwarpOSC
-        site_id = mujoco.mj_name2id(model_cpu, mujoco.mjtObj.mjOBJ_SITE, "pinch_site")
-        body_id = model_cpu.site_bodyid[site_id]
-        posture_t = torch.tensor(posture_rad, dtype=torch.float32, device=device)
-        max_torque_t = torch.tensor(MAX_JOINT_TORQUE, dtype=torch.float32, device=device)
-        osc = MjwarpOSC(
-            model_cpu    = model_cpu,
-            model_warp   = model_warp,
-            data_warp    = data_warp,
-            arm_dof_ids  = arm_dof_ids,
-            site_id      = site_id,
-            body_id      = body_id,
-            device       = device,
-            posture_weight = POSTURE_WEIGHT,
-            posture_target = posture_t,
-            max_torque     = max_torque_t,
-        )
-    else:
-        from osc_pinocchio import PinocchioOSC
-        osc = PinocchioOSC(n_envs=n_envs, posture_target=posture_rad)
-
     # ── pre-upload trajectory data to GPU (done once, reused every iteration) ───
     print("Uploading trajectory data to GPU...")
     gpu_traj = []
@@ -411,12 +372,14 @@ def main() -> None:
         tgt_quat_xyzw = torch.tensor(ed["tgt_quat"], dtype=torch.float32, device=device)
         # convert xyzw → wxyz once for mjwarp
         tgt_quat_wxyz_t = tgt_quat_xyzw[:, [3, 0, 1, 2]]
+        tau_t = torch.tensor(ed["tau"], dtype=torch.float32, device=device)
         gpu_traj.append({
-            "real_q_t":       real_q_t,          # (T, 7)
-            "tgt_pos_wxyz_t": tgt_pos_t,          # (T, 3)  same for both backends
-            "tgt_quat_wxyz_t": tgt_quat_wxyz_t,  # (T, 4) wxyz for mjwarp
-            "tgt_pos_np":     ed["tgt_pos"],      # (T, 3) numpy for pinocchio
-            "tgt_quat_np":    ed["tgt_quat"],     # (T, 4) xyzw numpy for pinocchio
+            "real_q_t":        real_q_t,           # (T, 7)
+            "tau_t":           tau_t,               # (T, 7) recorded torques (TAU_OFFSETS stripped)
+            "tgt_pos_wxyz_t":  tgt_pos_t,           # (T, 3)
+            "tgt_quat_wxyz_t": tgt_quat_wxyz_t,     # (T, 4) wxyz for mjwarp
+            "tgt_pos_np":      ed["tgt_pos"],        # (T, 3) numpy for pinocchio
+            "tgt_quat_np":     ed["tgt_quat"],       # (T, 4) xyzw numpy for pinocchio
         })
     print("  done.\n")
 
@@ -445,7 +408,6 @@ def main() -> None:
             model_warp, data_warp, model_cpu,
             arm_dof_ids, arm_ctrl_ids,
             exp_data, envs_per_exp,
-            args.osc_backend, osc,
             device,
             gpu_traj,
         )
@@ -512,8 +474,6 @@ def main() -> None:
     for j in range(N_ARM_JOINTS):
         print(f"joint_{j+1:<4}  {frictionloss[j]:>14.4f} {armature[j]:>10.4f} {damping[j]:>10.4f}")
 
-    if args.osc_backend == "pinocchio":
-        osc.shutdown()
 
 
 if __name__ == "__main__":
