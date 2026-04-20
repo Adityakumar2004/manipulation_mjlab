@@ -3,6 +3,8 @@
 
   <option integrator="implicitfast"/>
 
+  <size njmax="500" nconmax="200"/>
+
   <default>
     <default class="visual">
       <geom type="mesh" contype="0" conaffinity="0" group="2" material="kinova_dark"/>

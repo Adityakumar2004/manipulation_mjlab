@@ -27,18 +27,20 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "nn_policy"))
 
 # reuse helpers from run_cmaes
+import run_cmaes
 from run_cmaes import (
     ARM_JOINT_NAMES,
     MAX_JOINT_TORQUE,
     N_ARM_JOINTS,
     PHYSICS_DT,
     POSTURE_KP, POSTURE_KD, POSTURE_WEIGHT,
-    _TORQUE_XML,
+    _ASSETS_DIR,
     get_assets,
     kinova_deg_to_rad,
     load_and_resample,
     HOME_DEG,
 )
+_TORQUE_XML = run_cmaes._TORQUE_XML
 from osc_pinocchio import _PinocchioArm, _compute_osc_single
 
 
@@ -195,7 +197,19 @@ def main() -> None:
     parser.add_argument("--run-name",    default=None,
                         help="subdirectory name under plot-dir (e.g. baseline_v1). "
                              "Also used as the log file name. Defaults to timestamp.")
+    parser.add_argument("--xml",         default=None,
+                        help="XML filename inside assets/kinova_gen3/xmls/ "
+                             "(default: gen3_gripper_torque.xml). "
+                             "E.g. --xml tuned_gen3_gripper_torque.xml")
     args = parser.parse_args()
+
+    # resolve XML path
+    global _TORQUE_XML
+    if args.xml is not None:
+        _TORQUE_XML = _ASSETS_DIR / "xmls" / args.xml
+        if not _TORQUE_XML.exists():
+            raise FileNotFoundError(f"XML not found: {_TORQUE_XML}")
+        run_cmaes._TORQUE_XML = _TORQUE_XML
 
     logs_dir = Path(args.logs_dir)
     exp_dirs = sorted([d for d in logs_dir.iterdir()
@@ -214,7 +228,7 @@ def main() -> None:
         print(msg)
         _log_lines.append(msg)
 
-    log(f"Run: {run_name}  |  {len(exp_dirs)} experiments  |  plots → {plot_dir}\n")
+    log(f"Run: {run_name}  |  XML: {_TORQUE_XML.name}  |  {len(exp_dirs)} experiments  |  plots → {plot_dir}\n")
 
     # build model once
     spec = mujoco.MjSpec.from_file(str(_TORQUE_XML))

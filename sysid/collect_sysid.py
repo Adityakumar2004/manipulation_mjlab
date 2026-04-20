@@ -166,6 +166,11 @@ class PinocchioArm:
         )
         return J[:, self._v_idx]
 
+    def gravity(self, q):
+        self._set_q(q)
+        pin.computeGeneralizedGravity(self.model, self.data, self._q_full)
+        return self.data.g[self._v_idx].copy()
+
     def dynamics(self, q, dq):
         self._set_q(q, dq)
         pin.crba(self.model, self.data, self._q_full)
@@ -193,7 +198,7 @@ def pose_error_6d(target_pos, target_quat_xyzw, cur_pos, cur_rot):
     return np.concatenate([pos_err, ori_err])
 
 
-def compute_osc_torques(robot, target_pos, target_quat_xyzw, q, dq, *, gains, posture_target):
+def compute_osc_torques(robot:PinocchioArm, target_pos, target_quat_xyzw, q, dq, *, gains, posture_target):
     ee_pos, ee_rot = robot.fk(q)
     error   = pose_error_6d(target_pos, target_quat_xyzw, ee_pos, ee_rot)
     J       = robot.jacobian(q)
@@ -211,7 +216,12 @@ def compute_osc_torques(robot, target_pos, target_quat_xyzw, q, dq, *, gains, po
     N         = np.eye(7) - J.T @ J_dyn_inv.T
     tau_post  = gains["posture_kp"] * (posture_target - q) + gains["posture_kd"] * (0.0 - dq)
     tau       = J.T @ F + nle + gains["posture_weight"] * (N @ tau_post)
-    return np.clip(tau, -MAX_JOINT_TORQUE, MAX_JOINT_TORQUE)
+    
+    # return np.clip(tau, -MAX_JOINT_TORQUE, MAX_JOINT_TORQUE)
+    ## only taking into account of error no posture regulation and full dynamics compensations 
+    ## using simply J^T * PD 
+    tau_pd = J.T @ ddx_des + robot.gravity(q)
+    return np.clip(tau_pd, -MAX_JOINT_TORQUE, MAX_JOINT_TORQUE)
 
 
 # ── Real process ──────────────────────────────────────────────────────────────
@@ -222,7 +232,10 @@ def real_process_fn(
     shm_mode, shm_chirp_t, shm_trans_axis, shm_rot_axis, shm_q0, shm_ee0, shm_ee0_quat,
     shm_hw_cmd, shm_hw_state,
     stop_event, reset_event, reset_done_event,
-    chirp_cfg: dict, log_queue: mp.Queue,
+    shm_a_trans, shm_a_rot, shm_f_min, shm_f_max, shm_duration,
+    shm_exp_path,
+    log_queue: mp.Queue,
+    ramp: float = 2.0,
 ):
     """Runs on real hardware at 500 Hz.
 
@@ -238,7 +251,7 @@ def real_process_fn(
     _AXES = ["x", "y", "z"]
     robot          = PinocchioArm(str(_TORQUE_XML), ee_frame="pinch_site")
     posture_target = kinova_deg_to_rad(HOME_DEG)
-    chirp          = ChirpGenerator(**chirp_cfg)   # recreated at each chirp start
+    chirp          = None   # created at chirp start from shared-memory params
     buf            = SysidBuffer(chunk_size=LOG_CHUNK)
 
     hw = KinovaHardware(ip)
@@ -385,7 +398,15 @@ def real_process_fn(
                     ri = int(_np(shm_rot_axis)[0])
                     t_ax = _AXES[ti] if ti < 3 else None
                     r_ax = _AXES[ri] if ri < 3 else None
-                    chirp = ChirpGenerator(**{**chirp_cfg, "trans_axis": t_ax, "rot_axis": r_ax})
+                    chirp = ChirpGenerator(
+                        trans_axis=t_ax, rot_axis=r_ax,
+                        A_trans=float(_np(shm_a_trans)[0]),
+                        A_rot=float(_np(shm_a_rot)[0]),
+                        f_min=float(_np(shm_f_min)[0]),
+                        f_max=float(_np(shm_f_max)[0]),
+                        duration=float(_np(shm_duration)[0]),
+                        ramp=ramp,
+                    )
                     print(f"[real] chirp requested (trans={t_ax} rot={r_ax}) — "
                           f"capturing q0, holding for {SETTLE_TIME}s …")
                     ee0_pos, ee0_rot = robot.fk(q)
@@ -411,22 +432,25 @@ def real_process_fn(
                         )
                         tau_h += TAU_OFFSETS
                         hw.send_torques(tau_h, pos_deg)
-                        buf.append(
-                            t=time.perf_counter(),
-                            q=q_h, dq=dq_h, tau=tau_h,
-                            ee_pos=robot.fk(q_h)[0],
-                            tgt_pos=ee0_pos,
-                            tgt_quat=ee0_quat,
-                        )
-                        chunk = buf.maybe_flush()
-                        if chunk is not None:
-                            log_queue.put_nowait(chunk)
+                        # do NOT log during pre-chirp hold — only log active chirp data
                         elapsed = time.time() - t_i
                         if elapsed < OSC_DT:
                             time.sleep(OSC_DT - elapsed)
 
                     chirp_started = True
                     t_chirp_start = time.perf_counter()
+                    # switch logger to new file exactly at chirp start (after hold)
+                    exp_path_str = shm_exp_path.value.decode().rstrip("\x00")
+                    exp_meta = dict(
+                        A_trans=float(_np(shm_a_trans)[0]),
+                        A_rot=float(_np(shm_a_rot)[0]),
+                        f_min=float(_np(shm_f_min)[0]),
+                        f_max=float(_np(shm_f_max)[0]),
+                        duration=float(_np(shm_duration)[0]),
+                        ramp=ramp, osc_hz=OSC_HZ,
+                        trans_axis=str(t_ax), rot_axis=str(r_ax),
+                    )
+                    log_queue.put_nowait({"new_file": exp_path_str, "metadata": exp_meta})
                     print(f"[real] chirp started  q0 (deg): "
                           f"{np.rad2deg(q).round(1)}")
 
@@ -437,8 +461,13 @@ def real_process_fn(
 
                 if chirp.done(t_chirp):
                     _np(shm_mode)[0] = 0.0
-                    print("[real] chirp done")
                     chirp_started = False
+                    # flush remaining buffer and save file immediately
+                    chunk = buf.flush_remaining()
+                    if chunk is not None:
+                        log_queue.put_nowait(chunk)
+                    log_queue.put_nowait({"flush": True})
+                    print("[real] chirp done — file saved")
             else:
                 chirp_started = False
                 tgt_pos  = _np(shm_target)[:3].copy()
@@ -506,11 +535,14 @@ def sim_thread_fn(
     shm_target, shm_gains, shm_sim_hz, shm_mode, shm_chirp_t,
     shm_trans_axis, shm_rot_axis, shm_q0, shm_ee0, shm_ee0_quat, shm_q_sim, shm_q_real,
     stop_event, q0_ready_event, sync_event,
-    chirp_cfg: dict, log_queue: mp.Queue,
+    shm_a_trans, shm_a_rot, shm_f_min, shm_f_max, shm_duration,
+    shm_exp_path,
+    log_queue: mp.Queue,
+    ramp: float = 2.0,
     sim_only: bool = False,
 ):
     _AXES  = ["x", "y", "z"]
-    chirp  = ChirpGenerator(**chirp_cfg)   # recreated at each chirp start
+    chirp  = None   # created at chirp start from shared-memory params
     buf    = SysidBuffer(chunk_size=LOG_CHUNK)
     iters  = 0
     t_rate = time.time()
@@ -565,7 +597,15 @@ def sim_thread_fn(
                     ri = int(_np(shm_rot_axis)[0])
                     t_ax = _AXES[ti] if ti < 3 else None
                     r_ax = _AXES[ri] if ri < 3 else None
-                    chirp = ChirpGenerator(**{**chirp_cfg, "trans_axis": t_ax, "rot_axis": r_ax})
+                    chirp = ChirpGenerator(
+                        trans_axis=t_ax, rot_axis=r_ax,
+                        A_trans=float(_np(shm_a_trans)[0]),
+                        A_rot=float(_np(shm_a_rot)[0]),
+                        f_min=float(_np(shm_f_min)[0]),
+                        f_max=float(_np(shm_f_max)[0]),
+                        duration=float(_np(shm_duration)[0]),
+                        ramp=ramp,
+                    )
                     print(f"[sim] chirp requested (trans={t_ax} rot={r_ax}) — "
                           f"capturing q0, holding for {SETTLE_TIME}s …")
                     ee0_pos, ee0_rot = robot.fk(q_sim)
@@ -591,22 +631,25 @@ def sim_thread_fn(
                         effort_action.apply_actions()
                         entity.write_data_to_sim()
                         sim.step()
-                        buf.append(
-                            t=time.perf_counter(),
-                            q=q_h, dq=dq_h, tau=tau_h,
-                            ee_pos=robot.fk(q_h)[0],
-                            tgt_pos=ee0_pos,
-                            tgt_quat=ee0_quat,
-                        )
-                        chunk = buf.maybe_flush()
-                        if chunk is not None:
-                            log_queue.put_nowait(chunk)
+                        # do NOT log during pre-chirp hold — only log active chirp data
                         elapsed = time.time() - t_i
                         if elapsed < OSC_DT:
                             time.sleep(OSC_DT - elapsed)
 
                     t_chirp_start_sim = time.perf_counter()
                     _np(shm_chirp_t)[0] = 0.0
+                    # switch logger to new file exactly at chirp start
+                    exp_path_str = shm_exp_path.value.decode().rstrip("\x00")
+                    exp_meta = dict(
+                        A_trans=float(_np(shm_a_trans)[0]),
+                        A_rot=float(_np(shm_a_rot)[0]),
+                        f_min=float(_np(shm_f_min)[0]),
+                        f_max=float(_np(shm_f_max)[0]),
+                        duration=float(_np(shm_duration)[0]),
+                        ramp=ramp, osc_hz=OSC_HZ,
+                        trans_axis=str(t_ax), rot_axis=str(r_ax),
+                    )
+                    log_queue.put_nowait({"new_file": exp_path_str + "/sim", "metadata": exp_meta})
                     print(f"[sim] chirp started  q0 (deg): "
                           f"{np.rad2deg(q_sim).round(1)}")
                 else:
@@ -636,7 +679,32 @@ def sim_thread_fn(
                     # Real process has now set shm_ee0/shm_ee0_quat
                     ee0_pos  = _np(shm_ee0).copy()
                     ee0_quat = _np(shm_ee0_quat).copy()
+                    ti = int(_np(shm_trans_axis)[0])
+                    ri = int(_np(shm_rot_axis)[0])
+                    t_ax = _AXES[ti] if ti < 3 else None
+                    r_ax = _AXES[ri] if ri < 3 else None
+                    chirp = ChirpGenerator(
+                        trans_axis=t_ax, rot_axis=r_ax,
+                        A_trans=float(_np(shm_a_trans)[0]),
+                        A_rot=float(_np(shm_a_rot)[0]),
+                        f_min=float(_np(shm_f_min)[0]),
+                        f_max=float(_np(shm_f_max)[0]),
+                        duration=float(_np(shm_duration)[0]),
+                        ramp=ramp,
+                    )
                     t_chirp_start_sim = time.perf_counter()
+                    # switch logger to new file (real process already sent new_file for real log)
+                    exp_path_str = shm_exp_path.value.decode().rstrip("\x00")
+                    exp_meta = dict(
+                        A_trans=float(_np(shm_a_trans)[0]),
+                        A_rot=float(_np(shm_a_rot)[0]),
+                        f_min=float(_np(shm_f_min)[0]),
+                        f_max=float(_np(shm_f_max)[0]),
+                        duration=float(_np(shm_duration)[0]),
+                        ramp=ramp, osc_hz=OSC_HZ,
+                        trans_axis=str(t_ax), rot_axis=str(r_ax),
+                    )
+                    log_queue.put_nowait({"new_file": exp_path_str + "/sim", "metadata": exp_meta})
                     print("[sim] chirp started (following real)")
 
                 chirp_started = True
@@ -653,8 +721,13 @@ def sim_thread_fn(
 
             if chirp.done(t_chirp):
                 _np(shm_mode)[0] = 0.0
-                print("[sim] chirp done")
                 chirp_started = False
+                # flush remaining buffer and save file immediately
+                chunk = buf.flush_remaining()
+                if chunk is not None:
+                    log_queue.put_nowait(chunk)
+                log_queue.put_nowait({"flush": True})
+                print("[sim] chirp done — file saved")
         else:
             chirp_started = False
             tgt_pos  = _np(shm_target)[:3].copy()
@@ -738,7 +811,7 @@ def main():
     parser = argparse.ArgumentParser(description="Sysid chirp data collection")
     parser.add_argument("--ip",        default="192.168.1.10")
     parser.add_argument("--amp",       type=float, default=0.03,  help="translation chirp amplitude (m)")
-    parser.add_argument("--rot-amp",   type=float, default=0.1,   help="rotation chirp amplitude (rad)")
+    parser.add_argument("--rot-amp",   type=float, default=0.4,   help="rotation chirp amplitude (rad)")
     parser.add_argument("--f-min",     type=float, default=0.1,   help="chirp min freq (Hz)")
     parser.add_argument("--f-max",     type=float, default=2.0,   help="chirp max freq (Hz)")
     parser.add_argument("--duration",  type=float, default=40.0,  help="chirp duration (s)")
@@ -748,13 +821,6 @@ def main():
     parser.add_argument("--auto-start", type=float, default=0.0,
                         help="auto-start chirp after N seconds (for testing, 0=disabled)")
     args = parser.parse_args()
-
-    chirp_cfg = dict(
-        trans_axis="z", rot_axis=None,  # overridden per-chirp from GUI
-        A_trans=args.amp, A_rot=args.rot_amp,
-        f_min=args.f_min, f_max=args.f_max,
-        duration=args.duration, ramp=args.ramp,
-    )
 
     Path(args.logs_dir).mkdir(parents=True, exist_ok=True)
 
@@ -777,6 +843,13 @@ def main():
     shm_hw_cmd    = mp.Array(ctypes.c_double, 1)
     # hw_state: 0=OSC off, 1=OSC on (written by real process, read by main for GUI)
     shm_hw_state  = mp.Array(ctypes.c_double, 1)
+    # chirp numeric params — written by GUI at chirp start, read by workers
+    shm_a_trans   = mp.Array(ctypes.c_double, 1)   # A_trans  (m)
+    shm_a_rot     = mp.Array(ctypes.c_double, 1)   # A_rot    (rad)
+    shm_f_min     = mp.Array(ctypes.c_double, 1)   # f_min    (Hz)
+    shm_f_max     = mp.Array(ctypes.c_double, 1)   # f_max    (Hz)
+    shm_duration  = mp.Array(ctypes.c_double, 1)   # duration (s)
+    shm_exp_path  = mp.Array(ctypes.c_char, 512)   # exp output path (written by GUI, read by real process)
 
     home_rad = kinova_deg_to_rad(HOME_DEG)
     _np(shm_q_real)[:]  = home_rad
@@ -789,6 +862,11 @@ def main():
     _np(shm_rot_axis)[0]   = 3.0   # default disabled
     _np(shm_hw_cmd)[0]  = 0.0
     _np(shm_hw_state)[0] = 0.0   # starts as OSC off; real process sets to 1 once ready
+    _np(shm_a_trans)[0]  = args.amp
+    _np(shm_a_rot)[0]    = args.rot_amp
+    _np(shm_f_min)[0]    = args.f_min
+    _np(shm_f_max)[0]    = args.f_max
+    _np(shm_duration)[0] = args.duration
 
     stop_event       = mp.Event()
     reset_event      = mp.Event()
@@ -830,7 +908,10 @@ def main():
                 shm_mode, shm_chirp_t, shm_trans_axis, shm_rot_axis, shm_q0, shm_ee0, shm_ee0_quat,
                 shm_hw_cmd, shm_hw_state,
                 stop_event, reset_event, reset_done_event,
-                chirp_cfg, real_log_queue,
+                shm_a_trans, shm_a_rot, shm_f_min, shm_f_max, shm_duration,
+                shm_exp_path,
+                real_log_queue,
+                args.ramp,
             ),
             daemon=True,
         )
@@ -929,18 +1010,23 @@ def main():
         btn_sync      = server.gui.add_button("⟳  Sync sim → real", disabled=args.sim_only)
 
     with server.gui.add_folder("Chirp"):
-        server.gui.add_text(
-            "Config",
-            initial_value=f"A_trans={args.amp*100:.0f}cm  A_rot={args.rot_amp:.2f}rad  "
-                          f"f={args.f_min}→{args.f_max}Hz  T={args.duration}s",
-        )
-        txt_exp_name  = server.gui.add_text("Exp name", initial_value="exp1")
+        txt_exp_name  = server.gui.add_text("Exp name", initial_value="exp_uw")
         cb_trans      = server.gui.add_checkbox("Translation", initial_value=True)
         dd_trans_axis = server.gui.add_dropdown("Trans axis", options=["x", "y", "z"],
                                                 initial_value="z")
+        sl_a_trans    = server.gui.add_slider("A trans (m)", min=0.005, max=0.1,
+                                              step=0.005, initial_value=args.amp)
         cb_rot        = server.gui.add_checkbox("Rotation", initial_value=False)
         dd_rot_axis   = server.gui.add_dropdown("Rot axis", options=["x", "y", "z"],
                                                 initial_value="x")
+        sl_a_rot      = server.gui.add_slider("A rot (rad)", min=0.01, max=0.5,
+                                              step=0.01, initial_value=args.rot_amp)
+        sl_f_min      = server.gui.add_slider("f min (Hz)", min=0.05, max=1.0,
+                                              step=0.05, initial_value=args.f_min)
+        sl_f_max      = server.gui.add_slider("f max (Hz)", min=0.5,  max=5.0,
+                                              step=0.1,  initial_value=args.f_max)
+        sl_duration   = server.gui.add_slider("Duration (s)", min=5, max=120,
+                                              step=5, initial_value=args.duration)
         btn_start     = server.gui.add_button("▶  Start chirp")
         btn_stop      = server.gui.add_button("■  Stop chirp")
 
@@ -973,7 +1059,7 @@ def main():
 
     @btn_start.on_click
     def _start_chirp(_):
-        if _np(shm_mode)[0] == 0.0 and int(_np(shm_hw_state)[0]) == 1:
+        if _np(shm_mode)[0] == 0.0 and (args.sim_only or int(_np(shm_hw_state)[0]) == 1):
             t_ax     = dd_trans_axis.value if cb_trans.value else None
             r_ax     = dd_rot_axis.value   if cb_rot.value   else None
             if t_ax is None and r_ax is None:
@@ -983,9 +1069,14 @@ def main():
             exp_dir  = Path(args.logs_dir) / exp_name
             exp_dir.mkdir(parents=True, exist_ok=True)
 
-            meta = {**_base_meta, "trans_axis": str(t_ax), "rot_axis": str(r_ax)}
-            real_log_queue.put_nowait({"new_file": str(exp_dir / "real"), "metadata": meta})
-            sim_log_queue.put_nowait( {"new_file": str(exp_dir / "sim"),  "metadata": meta})
+            # write GUI chirp params to shared memory before workers read them
+            _np(shm_a_trans)[0]  = float(sl_a_trans.value)
+            _np(shm_a_rot)[0]    = float(sl_a_rot.value)
+            _np(shm_f_min)[0]    = float(sl_f_min.value)
+            _np(shm_f_max)[0]    = float(sl_f_max.value)
+            _np(shm_duration)[0] = float(sl_duration.value)
+            # write exp path to shared memory — real/sim processes send new_file at chirp start
+            shm_exp_path.value   = str(exp_dir).encode()
 
             main._exp_dir  = exp_dir   # type: ignore[attr-defined]
             main._exp_axis = f"t={t_ax}_r={r_ax}"  # type: ignore[attr-defined]
@@ -994,7 +1085,10 @@ def main():
             _np(shm_rot_axis)[0]   = ["x","y","z"].index(r_ax) if r_ax else 3.0
             _np(shm_chirp_t)[0]    = 0.0
             _np(shm_mode)[0]       = 1.0
-            print(f"[main] starting chirp  trans={t_ax} rot={r_ax}  exp={exp_name}")
+            print(f"[main] starting chirp  trans={t_ax} rot={r_ax}  "
+                  f"A_trans={sl_a_trans.value:.3f}m  A_rot={sl_a_rot.value:.3f}rad  "
+                  f"f={sl_f_min.value:.2f}→{sl_f_max.value:.1f}Hz  {sl_duration.value:.0f}s  "
+                  f"exp={exp_name}")
 
     @btn_stop.on_click
     def _stop_chirp(_):
@@ -1009,7 +1103,11 @@ def main():
         shm_target, shm_gains, shm_sim_hz, shm_mode, shm_chirp_t,
         shm_trans_axis, shm_rot_axis, shm_q0, shm_ee0, shm_ee0_quat, shm_q_sim, shm_q_real,
         th_stop, reset_done_event, sync_event,
-        chirp_cfg, sim_log_queue, args.sim_only,
+        shm_a_trans, shm_a_rot, shm_f_min, shm_f_max, shm_duration,
+        shm_exp_path,
+        sim_log_queue,
+        args.ramp,
+        args.sim_only,
     )).start()
 
     threading.Thread(target=viz_thread_fn, daemon=True, args=(

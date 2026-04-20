@@ -62,3 +62,6 @@ runs/
 *.tmp
 *.bak
 .cache/
+
+# Sysid plots
+sysid/cma_es/plots/

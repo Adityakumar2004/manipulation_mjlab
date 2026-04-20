@@ -78,6 +78,11 @@ class _PinocchioArm:
         )
         return J[:, self._v_idx]   # (6, 7)
 
+    def gravity(self, q: np.ndarray) -> np.ndarray:
+        self._set_state(q)
+        pin.computeGeneralizedGravity(self.model, self.data, self._q_full)
+        return self.data.g[self._v_idx].copy()
+
     def dynamics(
         self, q: np.ndarray, dq: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -132,16 +137,18 @@ def _compute_osc_single(
     ddx_des[:3] = KP_POS * error[:3] + KD_POS * (0.0 - ee_vel[:3])
     ddx_des[3:] = KP_ORI * error[3:] + KD_ORI * (0.0 - ee_vel[3:])
 
-    M, nle, J_dot_dq = arm.dynamics(q, dq)
+    # full OSC (kept for reference):
+    # M, nle, J_dot_dq = arm.dynamics(q, dq)
+    # M_inv     = np.linalg.inv(M)
+    # Lambda    = np.linalg.inv(J @ M_inv @ J.T)
+    # J_dyn_inv = M_inv @ J.T @ Lambda
+    # F         = Lambda @ (ddx_des - J_dot_dq)
+    # N_        = np.eye(7) - J.T @ J_dyn_inv.T
+    # tau_post  = POSTURE_KP * (posture_target - q) + POSTURE_KD * (0.0 - dq)
+    # tau       = J.T @ F + nle + POSTURE_WEIGHT * (N_ @ tau_post)
 
-    M_inv     = np.linalg.inv(M)
-    Lambda    = np.linalg.inv(J @ M_inv @ J.T)
-    J_dyn_inv = M_inv @ J.T @ Lambda
-    F         = Lambda @ (ddx_des - J_dot_dq)
-    N_        = np.eye(7) - J.T @ J_dyn_inv.T
-    tau_post  = POSTURE_KP * (posture_target - q) + POSTURE_KD * (0.0 - dq)
-    tau       = J.T @ F + nle + POSTURE_WEIGHT * (N_ @ tau_post)
-    tau       = np.clip(tau, -MAX_JOINT_TORQUE, MAX_JOINT_TORQUE)
+    tau = J.T @ ddx_des + arm.gravity(q)
+    tau = np.clip(tau, -MAX_JOINT_TORQUE, MAX_JOINT_TORQUE)
     return tau
 
 

@@ -20,8 +20,8 @@ Parameters optimised (21 total):
     frictionloss[0..6], armature[0..6], damping[0..6]  — one per arm joint
 
 OSC backends (--osc-backend):
-    mjwarp     — fully GPU-batched, no J_dot_dq, no TAU_OFFSETS  (fast)
-    pinocchio  — CPU-threaded, includes J_dot_dq + TAU_OFFSETS   (exact match to hardware)
+    mjwarp     — fully GPU-batched, no J_dot_dq  (fast)
+    pinocchio  — CPU-threaded, includes J_dot_dq (closer match to hardware controller)
 
 Run (must be executed from sysid/ directory):
     cd sysid/
@@ -63,7 +63,8 @@ N_PARAMS        = N_ARM_JOINTS * 3   # frictionloss, armature, damping
 HOME_DEG = np.array([0.0, 30.0, 0.0, 90.0, 0.0, 60.0, -90.0])
 
 MAX_JOINT_TORQUE = np.array([39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0])
-TAU_OFFSETS      = np.array([0.0,  0.0, -0.5,  0.0,  0.0, 1.0, 0.0])
+# TAU_OFFSETS = np.array([0.0, 0.0, -0.5, 0.0, 0.0, 1.0, 0.0])
+# Hardware-only torque zero-offset — NOT applied in sim. Lives in collect_sysid.py.
 
 KP_POS, KD_POS         = 50.0, 2.0
 KP_ORI, KD_ORI         = 10.0, 2.0
@@ -102,6 +103,12 @@ def kinova_deg_to_rad(deg: np.ndarray) -> np.ndarray:
 def load_and_resample(npz_path: Path) -> dict:
     """Load real.npz and resample onto a uniform 500 Hz grid.
 
+    The raw timestamps are wall-clock absolute times and may contain large
+    gaps (robot paused between experiments). We ignore the wall-clock span
+    and instead build a uniform grid of exactly N steps at PHYSICS_DT, where
+    N = number of raw samples. The raw timestamps are normalised to [0, N*dt]
+    so interpolation maps sample index → time, not wall-clock → time.
+
     Returns dict with keys: t, q, tgt_pos, tgt_quat, q0
     """
     d        = np.load(npz_path)
@@ -110,20 +117,29 @@ def load_and_resample(npz_path: Path) -> dict:
     tgt_pos  = d["tgt_pos"].astype(np.float64)
     tgt_quat = d["tgt_quat"].astype(np.float64)
 
-    t_uniform = np.arange(t_raw[0], t_raw[-1], PHYSICS_DT)
+    # Detect mid-recording gaps (robot repositioned between sessions).
+    # Any dt > 10x median is a gap — truncate there so sim never sees a
+    # teleportation it cannot follow.
+    dts        = np.diff(t_raw)
+    median_dt  = np.median(dts)
+    gap_idx    = np.where(dts > 10 * median_dt)[0]
+    if gap_idx.size > 0:
+        first_gap = int(gap_idx[0])
+        # keep only samples after the last gap (the clean continuous recording)
+        last_gap  = int(gap_idx[-1]) + 1
+        q_raw    = q_raw[last_gap:]
+        tgt_pos  = tgt_pos[last_gap:]
+        tgt_quat = tgt_quat[last_gap:]
 
-    q_interp       = interp1d(t_raw, q_raw,   axis=0, kind="linear",
-                               bounds_error=False, fill_value="extrapolate")(t_uniform)
-    tgt_pos_interp = interp1d(t_raw, tgt_pos, axis=0, kind="linear",
-                               bounds_error=False, fill_value="extrapolate")(t_uniform)
-    tgt_quat_interp = Slerp(t_raw, Rotation.from_quat(tgt_quat))(t_uniform).as_quat()
+    N = len(q_raw)
+    t_uniform = np.arange(N) * PHYSICS_DT
 
     return {
         "t":        t_uniform,
-        "q":        q_interp.astype(np.float32),
-        "tgt_pos":  tgt_pos_interp.astype(np.float32),
-        "tgt_quat": tgt_quat_interp.astype(np.float32),
-        "q0":       q_interp[0].astype(np.float32),
+        "q":        q_raw.astype(np.float32),
+        "tgt_pos":  tgt_pos.astype(np.float32),
+        "tgt_quat": tgt_quat.astype(np.float32),
+        "q0":       q_raw[0].astype(np.float32),
     }
 
 
@@ -217,6 +233,7 @@ def rollout(
     osc_backend:  str,
     osc:          object,          # MjwarpOSC or PinocchioOSC instance
     device:       str,
+    gpu_traj:     list[dict],      # pre-uploaded GPU tensors per experiment
 ) -> np.ndarray:
     """Run one full rollout, return per-env MSE scores (N,).
 
@@ -230,65 +247,62 @@ def rollout(
     T_steps  = [len(ed["t"]) for ed in exp_data]
     max_T    = max(T_steps)
 
-    scores = np.zeros(n_envs, dtype=np.float64)
-    counts = np.zeros(n_envs, dtype=np.int64)
+    # MSE accumulated entirely on GPU
+    scores_t = torch.zeros(n_envs, dtype=torch.float64, device=device)
+    counts_t = torch.zeros(n_envs, dtype=torch.int64,   device=device)
 
-    # ctrl buffer — only arm joints change, rest stay zero
-    ctrl_t = wp.to_torch(data_warp.ctrl)
+    # ctrl buffer — live view into warp data, stays on GPU
+    ctrl_t   = wp.to_torch(data_warp.ctrl)    # (N, nctrl)
+    qpos_t   = wp.to_torch(data_warp.qpos)    # (N, nq)
+    qvel_t   = wp.to_torch(data_warp.qvel)    # (N, nv)
     ctrl_t.zero_()
+
+    # pre-build index tensors for arm joints (GPU)
+    dof_idx  = torch.tensor(arm_dof_ids,  dtype=torch.long, device=device)   # (7,)
+    ctrl_idx = torch.tensor(arm_ctrl_ids, dtype=torch.long, device=device)   # (7,)
 
     for step in range(max_T):
 
-        # ── read sim state ────────────────────────────────────────────────────
-        qpos_t = wp.to_torch(data_warp.qpos)   # (N, nq) — live view
-        qvel_t = wp.to_torch(data_warp.qvel)   # (N, nv) — live view
-
         # ── compute torques per experiment group ──────────────────────────────
-        for exp_idx, ed in enumerate(exp_data):
+        for exp_idx in range(n_exps):
             if step >= T_steps[exp_idx]:
                 continue
 
             s = exp_idx * envs_per_exp
             e = s + envs_per_exp
-
-            tgt_pos  = ed["tgt_pos"][step]    # (3,)
-            tgt_quat = ed["tgt_quat"][step]   # (4,) xyzw
-            real_q   = ed["q"][step]          # (7,)
+            gt = gpu_traj[exp_idx]
 
             if osc_backend == "mjwarp":
-                # feed absolute target — osc reads sim state internally
-                tgt_pos_t  = torch.tensor(tgt_pos,  device=device).unsqueeze(0).expand(envs_per_exp, -1)
-                # convert xyzw → wxyz for mjwarp OSC
-                tgt_quat_wxyz = np.array([tgt_quat[3], tgt_quat[0], tgt_quat[1], tgt_quat[2]])
-                tgt_quat_t = torch.tensor(tgt_quat_wxyz, device=device).unsqueeze(0).expand(envs_per_exp, -1)
-                tau = osc.compute_torques(tgt_pos_t, tgt_quat_t, s, e)  # (envs_per_exp, 7)
-                tau_np = tau.cpu().numpy()
+                tgt_pos_t  = gt["tgt_pos_wxyz_t"][step].unsqueeze(0).expand(envs_per_exp, -1)   # (K, 3)
+                tgt_quat_t = gt["tgt_quat_wxyz_t"][step].unsqueeze(0).expand(envs_per_exp, -1)  # (K, 4)
+                tau = osc.compute_torques(tgt_pos_t, tgt_quat_t, s, e)   # (K, 7) on GPU
             else:
-                # pinocchio needs q/dq explicitly
-                q_np  = qpos_t[s:e, arm_dof_ids].cpu().numpy()   # (envs_per_exp, 7)
-                dq_np = qvel_t[s:e, arm_dof_ids].cpu().numpy()   # (envs_per_exp, 7)
-                tgt_pos_batch  = np.broadcast_to(tgt_pos,  (envs_per_exp, 3))
-                tgt_quat_batch = np.broadcast_to(tgt_quat, (envs_per_exp, 4))
-                tau_np = osc.compute_torques(tgt_pos_batch, tgt_quat_batch, q_np, dq_np)  # (envs_per_exp, 7)
+                # pinocchio — unavoidable CPU transfer
+                q_np  = qpos_t[s:e][:, dof_idx].cpu().numpy()
+                dq_np = qvel_t[s:e][:, dof_idx].cpu().numpy()
+                tgt_pos_np  = gt["tgt_pos_np"][step][np.newaxis].repeat(envs_per_exp, axis=0)
+                tgt_quat_np = gt["tgt_quat_np"][step][np.newaxis].repeat(envs_per_exp, axis=0)
+                tau = torch.tensor(
+                    osc.compute_torques(tgt_pos_np, tgt_quat_np, q_np, dq_np),
+                    dtype=torch.float32, device=device,
+                )   # (K, 7)
 
-            # write torques to ctrl
-            for j, ctrl_id in enumerate(arm_ctrl_ids):
-                ctrl_t[s:e, ctrl_id] = torch.tensor(
-                    tau_np[:, j], dtype=torch.float32, device=device
-                )
+            # write torques — single batched index_put
+            ctrl_t[s:e][:, ctrl_idx] = tau
 
-            # accumulate MSE against real q
-            q_sim = qpos_t[s:e, arm_dof_ids].cpu().numpy()   # (envs_per_exp, 7)
-            err   = q_sim - real_q[np.newaxis, :]             # (envs_per_exp, 7)
-            scores[s:e] += np.sum(err ** 2, axis=1)
-            counts[s:e] += 1
+            # accumulate MSE on GPU — no transfer
+            q_sim  = qpos_t[s:e][:, dof_idx]               # (K, 7)
+            real_q = gt["real_q_t"][step]                   # (7,)
+            err    = q_sim - real_q.unsqueeze(0)            # (K, 7)
+            scores_t[s:e] += err.pow(2).sum(dim=1).double()
+            counts_t[s:e] += 1
 
         # ── step physics ──────────────────────────────────────────────────────
         mjwarp.step(model_warp, data_warp)
 
-    valid = counts > 0
-    scores[valid] /= (counts[valid] * N_ARM_JOINTS)
-    return scores
+    valid = counts_t > 0
+    scores_t[valid] /= (counts_t[valid] * N_ARM_JOINTS).double()
+    return scores_t.cpu().numpy()
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -303,10 +317,22 @@ def main() -> None:
                         help="mjwarp = GPU batched (fast); pinocchio = exact hardware match")
     parser.add_argument("--max-steps",   type=int, default=5000,
                         help="max trajectory steps per experiment (500 Hz → 5000 = 10s)")
+    parser.add_argument("--xml",         default=None,
+                        help="XML filename inside assets/kinova_gen3/xmls/ "
+                             "(default: gen3_gripper_torque.xml). "
+                             "E.g. --xml tuned_gen3_gripper_torque.xml")
     parser.add_argument("--out",         default="cma_es/best_params.npz")
     args = parser.parse_args()
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    # resolve XML path
+    global _TORQUE_XML
+    if args.xml is not None:
+        _TORQUE_XML = _ASSETS_DIR / "xmls" / args.xml
+        if not _TORQUE_XML.exists():
+            raise FileNotFoundError(f"XML not found: {_TORQUE_XML}")
+    print(f"Using XML: {_TORQUE_XML.name}")
 
     # ── load & preprocess experiments ─────────────────────────────────────────
     logs_dir = Path(args.logs_dir)
@@ -373,6 +399,27 @@ def main() -> None:
         from osc_pinocchio import PinocchioOSC
         osc = PinocchioOSC(n_envs=n_envs, posture_target=posture_rad)
 
+    # ── pre-upload trajectory data to GPU (done once, reused every iteration) ───
+    print("Uploading trajectory data to GPU...")
+    gpu_traj = []
+    for ed in exp_data:
+        T = len(ed["t"])
+        # real joint positions (T, 7) on GPU
+        real_q_t = torch.tensor(ed["q"], dtype=torch.float32, device=device)
+        # targets on GPU
+        tgt_pos_t = torch.tensor(ed["tgt_pos"], dtype=torch.float32, device=device)
+        tgt_quat_xyzw = torch.tensor(ed["tgt_quat"], dtype=torch.float32, device=device)
+        # convert xyzw → wxyz once for mjwarp
+        tgt_quat_wxyz_t = tgt_quat_xyzw[:, [3, 0, 1, 2]]
+        gpu_traj.append({
+            "real_q_t":       real_q_t,          # (T, 7)
+            "tgt_pos_wxyz_t": tgt_pos_t,          # (T, 3)  same for both backends
+            "tgt_quat_wxyz_t": tgt_quat_wxyz_t,  # (T, 4) wxyz for mjwarp
+            "tgt_pos_np":     ed["tgt_pos"],      # (T, 3) numpy for pinocchio
+            "tgt_quat_np":    ed["tgt_quat"],     # (T, 4) xyzw numpy for pinocchio
+        })
+    print("  done.\n")
+
     # ── CMA-ES loop ───────────────────────────────────────────────────────────
     cmaes      = CMAES(pop_size=pop_size, sigma=args.sigma)
     best_score  = np.inf
@@ -400,6 +447,7 @@ def main() -> None:
             exp_data, envs_per_exp,
             args.osc_backend, osc,
             device,
+            gpu_traj,
         )
 
         # 5. aggregate per candidate (mean across exp groups)
@@ -410,6 +458,15 @@ def main() -> None:
             s = exp_idx * envs_per_exp
             candidate_scores += scores[s:s + envs_per_exp]
         candidate_scores /= n_exps
+
+        # replace NaN candidates with worst valid score + small margin
+        # so CMA-ES is pushed away without distorting the loss scale
+        bad  = ~np.isfinite(candidate_scores)
+        good = candidate_scores[~bad]
+        if bad.any():
+            penalty = (good.max() * 1.1) if len(good) > 0 else 1.0
+            candidate_scores[bad] = penalty
+            print(f"  [WARN] {bad.sum()} NaN candidates — replaced with penalty {penalty:.4f}")
 
         # 6. tell
         cmaes.tell(candidate_scores)
@@ -426,6 +483,20 @@ def main() -> None:
             f"iter RMSE {np.degrees(np.sqrt(candidate_scores[best_idx])):.4f} deg | "
             f"{time.time()-t_iter:.1f}s/iter | elapsed {time.time()-t0:.0f}s"
         )
+
+        if (iteration + 1) % 10 == 0:
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(
+                out,
+                frictionloss=best_params[0:7],
+                armature=best_params[7:14],
+                damping=best_params[14:21],
+                best_score=best_score,
+                best_params=best_params,
+                iteration=iteration + 1,
+            )
+            print(f"  [checkpoint saved → {out}]")
 
     # ── save ──────────────────────────────────────────────────────────────────
     out = Path(args.out)

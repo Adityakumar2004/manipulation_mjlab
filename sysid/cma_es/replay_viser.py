@@ -1,13 +1,14 @@
 """Viser replay of baseline sim-vs-real experiments.
 
 Shows sim (orange) and real (blue) robots overlaid in the same scene.
-Side panel has native uPlot charts for joint positions and errors —
-no matplotlib rendering, pure numerical data streamed to browser.
+Side panel has an experiment selector — switching exp tears down the old
+robot views and charts and rebuilds live. Charts grow in real-time with
+the playback using native uPlot (no matplotlib).
 
 Run (from sysid/ directory):
     python cma_es/replay_viser.py
-    python cma_es/replay_viser.py --exp exp2
-    python cma_es/replay_viser.py --exp exp1 --speed 4.0 --max-steps 5000
+    python cma_es/replay_viser.py --speed 4.0
+    python cma_es/replay_viser.py --max-steps 5000
 """
 
 from __future__ import annotations
@@ -29,12 +30,15 @@ from run_cmaes import (
     ARM_JOINT_NAMES,
     N_ARM_JOINTS,
     PHYSICS_DT,
-    _TORQUE_XML,
+    # _TORQUE_XML,
     get_assets,
     kinova_deg_to_rad,
     load_and_resample,
     HOME_DEG,
 )
+_SYSID_DIR  = Path(__file__).parent.parent
+_ASSETS_DIR = _SYSID_DIR.parent / "src/kinova_tasks/assets/kinova_gen3"
+_TORQUE_XML = _ASSETS_DIR / "xmls" / "tuned_gen3_gripper_torque.xml"
 from osc_pinocchio import _PinocchioArm, _compute_osc_single
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "nn_policy"))
@@ -56,11 +60,12 @@ def set_robot_q(
 
 # ── uPlot helpers ─────────────────────────────────────────────────────────────
 
-# 7 distinct colours for joints
 _JOINT_COLORS = [
     "#e41a1c", "#377eb8", "#4daf4a", "#984ea3",
     "#ff7f00", "#a65628", "#f781bf",
 ]
+_EMPTY = np.zeros(1, dtype=np.float64)
+
 
 def _make_series(label: str, color: str, dash: bool = False) -> uplot.Series:
     s: uplot.Series = {"label": label, "stroke": color, "width": 1.5}
@@ -69,79 +74,65 @@ def _make_series(label: str, color: str, dash: bool = False) -> uplot.Series:
     return s
 
 
-def build_position_chart(
-    server: viser.ViserServer,
-    t:      np.ndarray,   # (T,)
-    sim_q:  np.ndarray,   # (T, 7) deg
-    real_q: np.ndarray,   # (T, 7) deg
-    title:  str,
-) -> object:
-    """Create a uPlot faceted chart: 7 panels, each real + sim overlay."""
-    # data layout: [t, real_j1, sim_j1, real_j2, sim_j2, ..., real_j7, sim_j7]
-    data = (t.astype(np.float64),)
-    series: list[uplot.Series] = [{"label": "t"}]
+def build_joint_charts(server: viser.ViserServer) -> list[viser.GuiUplotHandle]:
+    handles = []
     for j in range(7):
-        data  += (real_q[:, j].astype(np.float64), sim_q[:, j].astype(np.float64))
-        series += [
-            _make_series(f"j{j+1} real", _JOINT_COLORS[j]),
-            _make_series(f"j{j+1} sim",  _JOINT_COLORS[j], dash=True),
-        ]
-
-    return server.gui.add_uplot(
-        data   = data,
-        series = tuple(series),
-        title  = title,
-        axes   = (
-            {"label": "time (s)"},
-            {"label": "position (deg)"},
-        ),
-        aspect = 3.0,
-    )
+        c = _JOINT_COLORS[j]
+        handles.append(server.gui.add_uplot(
+            data   = (_EMPTY, _EMPTY, _EMPTY),
+            series = (
+                {"label": "t"},
+                _make_series("real", c),
+                _make_series("sim",  c, dash=True),
+            ),
+            title  = f"j{j+1}  (deg)",
+            axes   = ({"label": "time (s)"}, {"label": "deg"}),
+            aspect = 2.5,
+        ))
+    return handles
 
 
-def build_error_chart(
-    server: viser.ViserServer,
-    t:      np.ndarray,   # (T,)
-    err_q:  np.ndarray,   # (T, 7) deg  (sim - real)
-    title:  str,
-) -> object:
-    """Create a uPlot chart: 7 error series on one panel."""
-    data = (t.astype(np.float64),)
-    series: list[uplot.Series] = [{"label": "t"}]
+def build_error_charts(server: viser.ViserServer, rmse_per_joint: np.ndarray) -> list[viser.GuiUplotHandle]:
+    handles = []
     for j in range(7):
-        data   += (err_q[:, j].astype(np.float64),)
-        rmse    = float(np.sqrt(np.mean(err_q[:, j] ** 2)))
-        series += [_make_series(f"j{j+1} RMSE={rmse:.2f}°", _JOINT_COLORS[j])]
-
-    return server.gui.add_uplot(
-        data   = data,
-        series = tuple(series),
-        title  = title,
-        axes   = (
-            {"label": "time (s)"},
-            {"label": "error (deg)"},
-        ),
-        aspect = 3.0,
-    )
+        c = _JOINT_COLORS[j]
+        handles.append(server.gui.add_uplot(
+            data   = (_EMPTY, _EMPTY),
+            series = ({"label": "t"}, _make_series(f"RMSE={rmse_per_joint[j]:.2f}°", c)),
+            title  = f"j{j+1} error  (deg)",
+            axes   = ({"label": "time (s)"}, {"label": "deg"}),
+            aspect = 2.5,
+        ))
+    return handles
 
 
-# ── Main replay ────────────────────────────────────────────────────────────────
+def update_charts(
+    charts_pos: list[viser.GuiUplotHandle],
+    charts_err: list[viser.GuiUplotHandle],
+    t:          np.ndarray,
+    sim_deg:    np.ndarray,
+    real_deg:   np.ndarray,
+    err_deg:    np.ndarray,
+    step:       int,
+) -> None:
+    s   = step + 1
+    t_s = t[:s]
+    for j in range(7):
+        charts_pos[j].data = (t_s, real_deg[:s, j], sim_deg[:s, j])
+        charts_err[j].data = (t_s, err_deg[:s, j])
 
-def run_replay(
+
+# ── Simulate one experiment ────────────────────────────────────────────────────
+
+def simulate(
     ed:           dict,
     model:        mujoco.MjModel,
     arm_dof_ids:  list[int],
     arm_ctrl_ids: list[int],
-    exp_name:     str,
-    speed:        float,
-    server:       viser.ViserServer,
-) -> None:
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run closed-loop OSC replay. Returns (sim_q, real_q) in radians, shape (T,7)."""
     T           = len(ed["t"])
     posture_rad = kinova_deg_to_rad(HOME_DEG)
-    t_sec       = np.arange(T, dtype=np.float64) * PHYSICS_DT
-
-    # ── Simulate ──────────────────────────────────────────────────────────────
-    print(f"  Simulating {exp_name} ({T} steps)...", flush=True)
     arm  = _PinocchioArm()
     data = mujoco.MjData(model)
     mujoco.mj_resetData(model, data)
@@ -162,75 +153,142 @@ def run_replay(
             data.ctrl[ctrl_id] = float(tau[j])
         mujoco.mj_step(model, data)
 
-    real_q  = ed["q"][:T]
-    sim_deg  = np.degrees(sim_q)
-    real_deg = np.degrees(real_q)
-    err_deg  = sim_deg - real_deg
-    rmse_overall = float(np.sqrt(np.mean(err_deg ** 2)))
-    print(f"  Done. Overall RMSE: {rmse_overall:.3f} deg", flush=True)
+    return sim_q, ed["q"][:T]
 
-    # ── Scene ─────────────────────────────────────────────────────────────────
-    scene     = ViserMujocoScene.create(server, model)
-    sim_view  = scene.add_robot("sim",  color=(0.95, 0.55, 0.05, 0.85))
-    real_view = scene.add_robot("real", color=(0.15, 0.50, 0.90, 0.55))
-    scene.create_visualization_gui()
 
-    data_sim  = mujoco.MjData(model)
-    data_real = mujoco.MjData(model)
+# ── Viewer state (mutable, swapped on exp change) ─────────────────────────────
 
-    # ── Playback controls ─────────────────────────────────────────────────────
-    with server.gui.add_folder("Replay"):
-        gui_step  = server.gui.add_slider("Step", min=0, max=T-1, step=1, initial_value=0)
-        gui_time  = server.gui.add_text("Time", initial_value="0.00 s")
-        gui_play  = server.gui.add_button("Play / Pause")
-        gui_speed = server.gui.add_slider("Speed", min=0.1, max=20.0, step=0.1, initial_value=speed)
+class _ViewerState:
+    """All per-experiment viser handles. Call .teardown() before rebuilding."""
 
-    # ── Charts (full trajectory data, browser handles pan/zoom) ───────────────
-    with server.gui.add_folder("Joint positions (deg)", expand_by_default=True):
-        chart_pos = build_position_chart(
-            server, t_sec, sim_deg, real_deg,
-            title=f"{exp_name} — real (solid) vs sim (dashed)",
+    def __init__(
+        self,
+        server:      viser.ViserServer,
+        model:       mujoco.MjModel,
+        arm_dof_ids: list[int],
+        sim_q:       np.ndarray,
+        real_q:      np.ndarray,
+        exp_name:    str,
+    ) -> None:
+        self.server      = server
+        self.model       = model
+        self.arm_dof_ids = arm_dof_ids
+        self.sim_q       = sim_q
+        self.real_q      = real_q
+        self.exp_name    = exp_name
+
+        T = len(sim_q)
+        self.t_sec    = np.arange(T, dtype=np.float64) * PHYSICS_DT
+        self.sim_deg  = np.degrees(sim_q)
+        self.real_deg = np.degrees(real_q)
+        self.err_deg  = self.sim_deg - self.real_deg
+        self.rmse_per_joint = np.sqrt(np.mean(self.err_deg**2, axis=0))
+        self.rmse_overall   = float(np.sqrt(np.mean(self.err_deg**2)))
+
+        self.data_sim  = mujoco.MjData(model)
+        self.data_real = mujoco.MjData(model)
+
+        # 3-D robot views
+        self.scene     = ViserMujocoScene.create(server, model)
+        self.sim_view  = self.scene.add_robot("sim",  color=(0.95, 0.55, 0.05, 0.85))
+        self.real_view = self.scene.add_robot("real", color=(0.15, 0.50, 0.90, 0.55))
+        self.scene.create_visualization_gui()
+
+        # Playback controls
+        with server.gui.add_folder("Replay") as self._replay_folder:
+            self.gui_step  = server.gui.add_slider("Step", min=0, max=T-1, step=1, initial_value=0)
+            self.gui_play  = server.gui.add_button("Play / Pause")
+            self.gui_speed = server.gui.add_slider("Speed", min=0.1, max=20.0, step=0.1, initial_value=1.0)
+            self.gui_time  = server.gui.add_text("Time", initial_value="0.00 s")
+            self.gui_rt    = server.gui.add_text("RT", initial_value="—")
+            self.gui_info  = server.gui.add_markdown(
+                f"**{exp_name}** — {T} steps / {T*PHYSICS_DT:.1f}s\n\n"
+                f"Overall RMSE: **{self.rmse_overall:.3f}°**"
+            )
+
+        # Charts
+        with server.gui.add_folder("Joint positions (deg)", expand_by_default=True) as self._pos_folder:
+            self.charts_pos = build_joint_charts(server)
+
+        with server.gui.add_folder(
+            f"Sim − real error  (RMSE {self.rmse_overall:.3f}°)", expand_by_default=True
+        ) as self._err_folder:
+            self.charts_err = build_error_charts(server, self.rmse_per_joint)
+
+        # Shared step — written by slider callback, read by loop
+        self._step = 0
+        self._playing = threading.Event()
+        self._playing.set()
+        self._stop    = threading.Event()
+
+        @self.gui_play.on_click
+        def _(_) -> None:
+            if self._playing.is_set():
+                self._playing.clear()
+            else:
+                self._playing.set()
+
+        @self.gui_step.on_update
+        def _(event) -> None:
+            self._step = event.target.value
+            self._update_frame(self._step)
+
+        self._update_frame(0)
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _update_frame(self, step: int) -> None:
+        set_robot_q(self.model, self.data_sim,  self.arm_dof_ids, self.sim_q[step])
+        self.sim_view.update(self.data_sim)
+        set_robot_q(self.model, self.data_real, self.arm_dof_ids, self.real_q[step])
+        self.real_view.update(self.data_real)
+        update_charts(
+            self.charts_pos, self.charts_err,
+            self.t_sec, self.sim_deg, self.real_deg, self.err_deg, step,
         )
 
-    with server.gui.add_folder("Sim − real error (deg)", expand_by_default=True):
-        chart_err = build_error_chart(
-            server, t_sec, err_deg,
-            title=f"{exp_name} — overall RMSE {rmse_overall:.3f}°",
-        )
+    def _loop(self) -> None:
+        T        = len(self.sim_q)
+        alpha    = 0.05          # EMA smoothing for RTF
+        rtf_ema  = self.gui_speed.value
+        while not self._stop.is_set():
+            if self._playing.is_set():
+                t0 = time.perf_counter()
+                self._step = (self._step + 1) % T
+                self.gui_step.value = self._step
+                self._update_frame(self._step)
+                target_dt = PHYSICS_DT / self.gui_speed.value
+                elapsed   = time.perf_counter() - t0
+                sleep_dt  = max(0.0, target_dt - elapsed)
+                time.sleep(sleep_dt)
+                actual_dt = time.perf_counter() - t0
+                actual_rtf = PHYSICS_DT / actual_dt if actual_dt > 0 else 0.0
+                rtf_ema = (1 - alpha) * rtf_ema + alpha * actual_rtf
+                self.gui_time.value = f"{self.t_sec[self._step]:.2f} s / {self.t_sec[-1]:.1f} s"
+                self.gui_rt.value   = f"{rtf_ema:.2f}x  (target {self.gui_speed.value:.1f}x)"
+            else:
+                time.sleep(0.05)
 
-    # ── Playback loop ─────────────────────────────────────────────────────────
-    playing = threading.Event()
-    playing.set()
+    def teardown(self) -> None:
+        """Stop playback thread and remove all viser handles."""
+        self._stop.set()
+        self._playing.set()   # unblock thread so it can exit
+        self._thread.join(timeout=1.0)
 
-    @gui_play.on_click
-    def _(_) -> None:
-        if playing.is_set():
-            playing.clear()
-        else:
-            playing.set()
+        for h in self.charts_pos + self.charts_err:
+            h.remove()
+        self.gui_step.remove()
+        self.gui_play.remove()
+        self.gui_speed.remove()
+        self.gui_time.remove()
+        self.gui_rt.remove()
+        self.gui_info.remove()
 
-    def update_frame(step: int) -> None:
-        set_robot_q(model, data_sim,  arm_dof_ids, sim_q[step])
-        sim_view.update(data_sim)
-        set_robot_q(model, data_real, arm_dof_ids, real_q[step])
-        real_view.update(data_real)
-        gui_time.value = f"{t_sec[step]:.2f} s / {t_sec[-1]:.1f} s"
-
-    @gui_step.on_update
-    def _(event) -> None:
-        update_frame(event.target.value)
-
-    update_frame(0)
-
-    step = 0
-    while True:
-        if playing.is_set():
-            step = (step + 1) % T
-            gui_step.value = step
-            update_frame(step)
-            time.sleep(PHYSICS_DT / gui_speed.value)
-        else:
-            time.sleep(0.05)
+        for view in [self.sim_view, self.real_view]:
+            for h in view._handles.values():
+                h.remove()
+            for h in view._site_handles.values():
+                h.remove()
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
@@ -238,11 +296,9 @@ def run_replay(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--logs-dir",  default="logs")
-    parser.add_argument("--exp",       default=None,
-                        help="experiment name to replay (default: first found)")
     parser.add_argument("--max-steps", type=int, default=None)
-    parser.add_argument("--speed",     type=float, default=1.0)
     parser.add_argument("--port",      type=int, default=8080)
+    parser.add_argument("--speed",     type=float, default=1.0)
     args = parser.parse_args()
 
     logs_dir = Path(args.logs_dir)
@@ -251,18 +307,7 @@ def main() -> None:
     if not exp_dirs:
         raise RuntimeError(f"No experiments in {logs_dir}")
 
-    if args.exp:
-        matches = [d for d in exp_dirs if d.name == args.exp]
-        if not matches:
-            raise RuntimeError(f"Experiment '{args.exp}' not found")
-        exp_dir = matches[0]
-    else:
-        exp_dir = exp_dirs[0]
-
-    ed = load_and_resample(exp_dir / "real.npz")
-    if args.max_steps and len(ed["t"]) > args.max_steps:
-        for k in ("t", "q", "tgt_pos", "tgt_quat"):
-            ed[k] = ed[k][:args.max_steps]
+    exp_names = [d.name for d in exp_dirs]
 
     spec = mujoco.MjSpec.from_file(str(_TORQUE_XML))
     spec.assets = get_assets()
@@ -271,9 +316,57 @@ def main() -> None:
     arm_ctrl_ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, n) for n in ARM_JOINT_NAMES]
 
     server = viser.ViserServer(port=args.port)
-    print(f"Viser at http://localhost:{args.port}  —  replaying {exp_dir.name}")
+    print(f"Viser at http://localhost:{args.port}")
 
-    run_replay(ed, model, arm_dof_ids, arm_ctrl_ids, exp_dir.name, args.speed, server)
+    # ── Exp selector (always visible) ─────────────────────────────────────────
+    with server.gui.add_folder("Experiment", expand_by_default=True):
+        gui_exp    = server.gui.add_dropdown("Select", options=exp_names, initial_value=exp_names[0])
+        gui_load   = server.gui.add_button("Load")
+        gui_status = server.gui.add_markdown("_Click Load to start._")
+
+    # ── Cache: name → (sim_q, real_q) so re-selecting is instant ──────────────
+    cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    current_state: list[_ViewerState | None] = [None]   # mutable container
+
+    def load_exp(exp_name: str) -> None:
+        gui_status.content = f"⏳ Simulating **{exp_name}**…"
+
+        # tear down previous
+        if current_state[0] is not None:
+            current_state[0].teardown()
+            current_state[0] = None
+
+        if exp_name not in cache:
+            exp_dir = next(d for d in exp_dirs if d.name == exp_name)
+            ed = load_and_resample(exp_dir / "real.npz")
+            if args.max_steps and len(ed["t"]) > args.max_steps:
+                for k in ("t", "q", "tgt_pos", "tgt_quat"):
+                    ed[k] = ed[k][:args.max_steps]
+            print(f"Simulating {exp_name} ({len(ed['t'])} steps)...", flush=True)
+            sim_q, real_q = simulate(ed, model, arm_dof_ids, arm_ctrl_ids)
+            cache[exp_name] = (sim_q, real_q)
+            print(f"Done.", flush=True)
+
+        sim_q, real_q = cache[exp_name]
+        state = _ViewerState(server, model, arm_dof_ids, sim_q, real_q, exp_name)
+        state.gui_speed.value = args.speed
+        current_state[0] = state
+        gui_status.content = (
+            f"▶ **{exp_name}**  —  "
+            f"RMSE {state.rmse_overall:.3f}°  |  "
+            f"{len(sim_q)} steps / {len(sim_q)*PHYSICS_DT:.1f}s"
+        )
+
+    @gui_load.on_click
+    def _(_) -> None:
+        threading.Thread(target=load_exp, args=(gui_exp.value,), daemon=True).start()
+
+    # auto-load first exp
+    threading.Thread(target=load_exp, args=(exp_names[0],), daemon=True).start()
+
+    # keep main thread alive
+    while True:
+        time.sleep(1.0)
 
 
 if __name__ == "__main__":

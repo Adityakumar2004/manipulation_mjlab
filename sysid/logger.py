@@ -152,9 +152,15 @@ def logger_process_fn(
             _flush(chunks, total_rows, cur_path, cur_meta)
             break
 
-        if isinstance(msg, dict) and "new_file" in msg:
-            # flush current file, switch to new path
+        if isinstance(msg, dict) and "flush" in msg:
+            # flush current file immediately (chirp just ended)
             _flush(chunks, total_rows, cur_path, cur_meta)
+            chunks     = []
+            total_rows = 0
+            continue
+
+        if isinstance(msg, dict) and "new_file" in msg:
+            # switch to new file path (sent before chirp starts)
             cur_path   = msg["new_file"]
             cur_meta   = msg.get("metadata", cur_meta)
             chunks     = []
