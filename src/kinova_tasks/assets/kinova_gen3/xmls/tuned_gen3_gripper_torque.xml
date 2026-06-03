@@ -1,7 +1,7 @@
 <mujoco model="gen3_gripper_torque_tuned">
   <compiler angle="radian" meshdir="assets" />
   <option integrator="implicitfast" />
-  <size njmax="200" nconmax="100" />
+  <size njmax="500" nconmax="200" />
   <default>
     <default class="visual">
       <geom type="mesh" contype="0" conaffinity="0" group="2" material="kinova_dark" />
@@ -77,37 +77,37 @@
       <geom class="collision" mesh="base_link" />
       <body name="shoulder_link" pos="0 0 0.15643" quat="0 1 0 0">
         <inertial pos="-2.3e-05 -0.010364 -0.07336" quat="0.707051 0.0451246 -0.0453544 0.704263" mass="1.3773" diaginertia="0.00488868 0.00457 0.00135132" />
-        <joint name="joint_1" class="arm_joint_large" range="-6.28318 6.28318" frictionloss="0.174984" armature="2.689647" damping="6.651894" />
+        <joint name="joint_1" class="arm_joint_large" range="-6.28318 6.28318" frictionloss="2.940261" armature="10.895224" damping="41.252628" />
         <geom class="visual" mesh="shoulder_link" />
         <geom class="collision" mesh="shoulder_link" />
         <body name="half_arm_1_link" pos="0 0.005375 -0.12838" quat="1 1 0 0">
           <inertial pos="-4.4e-05 -0.09958 -0.013278" quat="0.482348 0.516286 -0.516862 0.483366" mass="1.1636" diaginertia="0.0113017 0.011088 0.00102532" />
-          <joint name="joint_2" class="arm_joint_large" range="-2.24 2.24" frictionloss="2.286262" armature="15.484211" damping="40.824354" />
+          <joint name="joint_2" class="arm_joint_large" range="-2.24 2.24" frictionloss="4.979749" armature="19.773382" damping="48.654209" />
           <geom class="visual" mesh="half_arm_1_link" />
           <geom class="collision" mesh="half_arm_1_link" />
           <body name="half_arm_2_link" pos="0 -0.21038 -0.006375" quat="1 -1 0 0">
             <inertial pos="-4.4e-05 -0.006641 -0.117892" quat="0.706144 0.0213722 -0.0209128 0.707437" mass="1.1636" diaginertia="0.0111633 0.010932 0.00100671" />
-            <joint name="joint_3" class="arm_joint_large" range="-6.28318 6.28318" frictionloss="1.035709" armature="2.647703" damping="13.887113" />
+            <joint name="joint_3" class="arm_joint_large" range="-6.28318 6.28318" frictionloss="4.814995" armature="5.842108" damping="2.283419" />
             <geom class="visual" mesh="half_arm_2_link" />
             <geom class="collision" mesh="half_arm_2_link" />
             <body name="forearm_link" pos="0 0.006375 -0.21038" quat="1 1 0 0">
               <inertial pos="-1.8e-05 -0.075478 -0.015006" quat="0.483678 0.515961 -0.515859 0.483455" mass="0.9302" diaginertia="0.00834839 0.008147 0.000598606" />
-              <joint name="joint_4" class="arm_joint_large" range="-2.57 2.57" frictionloss="2.193699" armature="6.508766" damping="44.259898" />
+              <joint name="joint_4" class="arm_joint_large" range="-2.57 2.57" frictionloss="4.621941" armature="15.080309" damping="46.914057" />
               <geom class="visual" mesh="forearm_link" />
               <geom class="collision" mesh="forearm_link" />
               <body name="spherical_wrist_1_link" pos="0 -0.20843 -0.006375" quat="1 -1 0 0">
                 <inertial pos="1e-06 -0.009432 -0.063883" quat="0.703558 0.0707492 -0.0707492 0.703558" mass="0.6781" diaginertia="0.00165901 0.001596 0.000346988" />
-                <joint name="joint_5" class="arm_joint_small" range="-6.28318 6.28318" frictionloss="1.017029" armature="0.039703" damping="1.082235" />
+                <joint name="joint_5" class="arm_joint_small" range="-6.28318 6.28318" frictionloss="0.516053" armature="7.790209" damping="13.479738" />
                 <geom class="visual" mesh="spherical_wrist_1_link" />
                 <geom class="collision" mesh="spherical_wrist_1_link" />
                 <body name="spherical_wrist_2_link" pos="0 0.00017505 -0.10593" quat="1 1 0 0">
                   <inertial pos="1e-06 -0.045483 -0.00965" quat="0.44426 0.550121 -0.550121 0.44426" mass="0.6781" diaginertia="0.00170087 0.001641 0.00035013" />
-                  <joint name="joint_6" class="arm_joint_small" range="-2.09 2.09" frictionloss="9.681676" armature="6.652530" damping="20.651399" />
+                  <joint name="joint_6" class="arm_joint_small" range="-2.09 2.09" frictionloss="1.271322" armature="4.393695" damping="3.947667" />
                   <geom class="visual" mesh="spherical_wrist_2_link" />
                   <geom class="collision" mesh="spherical_wrist_2_link" />
                   <body name="bracelet_link" pos="0 -0.10593 -0.00017505" quat="1 -1 0 0">
                     <inertial pos="0.000281 0.011402 -0.029798" quat="0.394358 0.596779 -0.577293 0.393789" mass="0.5" diaginertia="0.000657336 0.000587019 0.000320645" />
-                    <joint name="joint_7" class="arm_joint_small" range="-6.28318 6.28318" frictionloss="8.782073" armature="4.916917" damping="21.665583" />
+                    <joint name="joint_7" class="arm_joint_small" range="-6.28318 6.28318" frictionloss="3.684653" armature="9.387098" damping="5.580961" />
                     <geom class="visual" mesh="bracelet_with_vision_link" />
                     <geom class="collision" mesh="bracelet_with_vision_link" />
                     <camera name="wrist" pos="0 -0.05639 -0.058475" quat="0 0 0 1" fovy="41.83792730009236" resolution="640 480" />

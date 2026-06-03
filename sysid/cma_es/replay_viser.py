@@ -30,12 +30,19 @@ from run_cmaes import (
     ARM_JOINT_NAMES,
     N_ARM_JOINTS,
     PHYSICS_DT,
-    # _TORQUE_XML,
-    get_assets,
-    kinova_deg_to_rad,
-    load_and_resample,
     HOME_DEG,
+    load_and_resample,
+    build_base_model,
 )
+
+def get_assets():
+    assets_dir = _ASSETS_DIR / "xmls" / "assets"
+    return {f.name: f.read_bytes() for f in assets_dir.iterdir() if f.is_file()}
+
+def kinova_deg_to_rad(deg):
+    s = deg.copy()
+    s[s > 180.0] -= 360.0
+    return np.deg2rad(s)
 _SYSID_DIR  = Path(__file__).parent.parent
 _ASSETS_DIR = _SYSID_DIR.parent / "src/kinova_tasks/assets/kinova_gen3"
 _TORQUE_XML = _ASSETS_DIR / "xmls" / "tuned_gen3_gripper_torque.xml"
